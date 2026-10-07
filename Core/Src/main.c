@@ -140,7 +140,7 @@ int main(void)
   /* Bring up the SD card: SPI3 DMA driver first, then the block layer. The
      SPI3 DMA handles are linked inside HAL_SPI_MspInit(), so the driver is
      usable as soon as MX_SPI3_Init() has completed. */
-  SpiDma_Init();
+  // SpiDma_Init();
   Sd_Init();
   UART_Printf("SD card: %s\r\n", Sd_StatusText(Sd_LastStatus()));
 

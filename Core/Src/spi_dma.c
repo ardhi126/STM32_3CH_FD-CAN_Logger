@@ -21,9 +21,9 @@ static volatile uint8_t s_ready = 1U;
 static volatile uint8_t s_xfer_error = 0U;
 
 /* CubeMX-generated SPI3 prescaler for the runtime (FAST) clock, captured from
-   hspi3.Init.BaudRatePrescaler by the first SpiDma_Init() call. A separate
-   valid flag (not a 0U sentinel) distinguishes "not captured yet" from a
-   legitimate /2 prescaler, whose HAL value SPI_BAUDRATEPRESCALER_2 is
+   hspi3.Init.BaudRatePrescaler on the first clock switch (SpiDma_SetClock()).
+   A separate valid flag (not a 0U sentinel) distinguishes "not captured yet"
+   from a legitimate /2 prescaler, whose HAL value SPI_BAUDRATEPRESCALER_2 is
    0x00000000. */
 static uint32_t s_presc_fast = 0U;
 static bool s_presc_fast_valid = false;
@@ -43,17 +43,6 @@ void SpiDma_Init(void)
 
     s_xfer_error = 0U;
     s_ready = 1U;
-
-    /* Capture the CubeMX-generated runtime prescaler exactly once: the first
-       init runs after MX_SPI3_Init() at boot, when hspi3.Init.BaudRatePre-
-       scaler still holds the .ioc value. Later re-inits may find the handle
-       already overwritten by the SLOW identification clock, so only the
-       first capture is reliable. */
-    if (!s_presc_fast_valid)
-    {
-        s_presc_fast = hspi3.Init.BaudRatePrescaler;
-        s_presc_fast_valid = true;
-    }
 
     /* Leave the card deselected while the bus is idle. */
     SpiDma_Deselect();
@@ -85,9 +74,9 @@ SpiDma_Status SpiDma_WaitReady(uint32_t timeout_ms)
      625 kHz is the closest achievable here and is proven with this card).
    - FAST: the prescaler CubeMX generates from the .ioc (SPI3.BaudRate
      Prescaler) into hspi3.Init.BaudRatePrescaler inside MX_SPI3_Init(). It is
-     captured once by the first SpiDma_Init() call, so the runtime rate is a
-     single .ioc edit plus CubeMX regeneration - no separate define to keep
-     in sync with the generated code. */
+     captured once on the first clock switch, so the runtime rate is a single
+     .ioc edit plus CubeMX regeneration - no separate define to keep in sync
+     with the generated code. */
 #define SPI_DMA_PRESC_SLOW      SPI_BAUDRATEPRESCALER_256
 
 SpiDma_Status SpiDma_SetClock(SpiDma_Clock clock)
@@ -100,8 +89,24 @@ SpiDma_Status SpiDma_SetClock(SpiDma_Clock clock)
         return SPI_DMA_ERR_BUSY;
     }
 
+    /* Capture the CubeMX-generated runtime prescaler exactly once, on the
+       first switch that still finds it in the handle. SetClock() is the only
+       writer of hspi3.Init.BaudRatePrescaler besides MX_SPI3_Init(), so the
+       first call always sees the .ioc value - whether or not SpiDma_Init()
+       ran earlier in the boot sequence. The != SLOW check stops a capture
+       that would otherwise grab the /256 leftovers after the identification
+       phase (e.g. when Sd_Init() re-inits the driver mid-sequence). */
+    if (!s_presc_fast_valid && (hspi3.Init.BaudRatePrescaler != SPI_DMA_PRESC_SLOW))
+    {
+        s_presc_fast = hspi3.Init.BaudRatePrescaler;
+        s_presc_fast_valid = true;
+    }
+
+    /* s_presc_fast is only zero when no capture ever happened (degenerate
+       .ioc settings such as /256, i.e. FAST == SLOW); fall back to the
+       historical 20 MHz default instead of writing 0 (= /2, 80 MHz). */
     hspi3.Init.BaudRatePrescaler = (clock == SPI_DMA_CLK_FAST)
-                                 ? s_presc_fast
+                                 ? (s_presc_fast_valid ? s_presc_fast : SPI_BAUDRATEPRESCALER_8)
                                  : SPI_DMA_PRESC_SLOW;
 
     /* HAL_SPI_Init() disables SPE, rewrites CR1/CR2 and leaves the handle at

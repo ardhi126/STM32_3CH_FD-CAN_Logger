@@ -40,9 +40,9 @@ typedef enum
 } SpiDma_Status;
 
 /* Initialise the DMA handles, CS idle level and the 0xFF dummy transmit pattern.
-   Safe to call more than once. Must run after MX_SPI3_Init(): the runtime
+   Safe to call more than once; does not touch the SPI3 clock. The runtime
    (FAST) prescaler is captured from hspi3.Init.BaudRatePrescaler on the first
-   call. Returns after the driver reports ready. */
+   SpiDma_SetClock() call. Returns after the driver reports ready. */
 void SpiDma_Init(void);
 
 /* True when no transfer is in flight and the driver can accept a new one. */
@@ -52,7 +52,7 @@ bool SpiDma_IsReady(void);
 SpiDma_Status SpiDma_WaitReady(uint32_t timeout_ms);
 
 /* Runtime SPI3 clock selection: SLOW is fixed in spi_dma.c; FAST follows the
-   CubeMX-generated prescaler captured from MX_SPI3_Init(). */
+   CubeMX-generated prescaler (captured on the first clock switch). */
 typedef enum
 {
     SPI_DMA_CLK_SLOW = 0U,  /* card identification clock (slowest SPI3 can run) */
