@@ -17,14 +17,15 @@
   * removes the per-sector command round trip, lets the card pipeline reads
   * and - via a best-effort ACMD23 pre-erase ahead of CMD25 - lets it erase
   * during the write instead of on demand. At the fast runtime clock
-  * (20 Mbit/s) one 512 byte block crosses the wire in ~0.2 ms.
+  * (the CubeMX-generated SPI3 prescaler) one 512 byte block crosses the
+  * wire in ~0.2 ms at the default 20 Mbit/s.
   */
 
 #define SD_CMD0_RETRIES         10U
 #define SD_INIT_TIMEOUT_MS      1500U  /* ACMD41 polling window */
 #define SD_TOKEN_TIMEOUT_MS     150U   /* wait for 0xFE data token */
 #define SD_BUSY_TIMEOUT_MS      300U   /* card busy after a write */
-#define SD_XFER_TIMEOUT_MS      500U   /* one DMA chunk (512 B @ 20 Mbit/s ~ 0.2 ms; ~7 ms at the init clock) */
+#define SD_XFER_TIMEOUT_MS      500U   /* one DMA chunk (512 B ~0.2 ms at the default 20 Mbit/s; ~7 ms at the init clock) */
 
 #define SD_R1_IDLE              0x01U
 #define SD_R1_ILLEGAL_CMD       0x04U
@@ -531,7 +532,7 @@ Sd_Status Sd_Init(void)
     /* Identification runs at the slowest SPI3 clock: the SD spec asks for
        <= 400 kHz until the card leaves idle, and 625 kHz (max prescaler) is
        the closest this bus can do. A failed switch means the handle is not
-       idle, so refuse to talk to the card at the 20 MHz default instead of
+       idle, so refuse to talk to the card at the fast CubeMX default instead of
        failing obscurely inside CMD0. The fast CubeMX default is restored
        unconditionally afterwards, so neither success nor failure leaves the
        bus running at the init clock. */

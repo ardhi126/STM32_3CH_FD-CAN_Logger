@@ -40,7 +40,9 @@ typedef enum
 } SpiDma_Status;
 
 /* Initialise the DMA handles, CS idle level and the 0xFF dummy transmit pattern.
-   Safe to call more than once. Returns after the driver reports ready. */
+   Safe to call more than once. Must run after MX_SPI3_Init(): the runtime
+   (FAST) prescaler is captured from hspi3.Init.BaudRatePrescaler on the first
+   call. Returns after the driver reports ready. */
 void SpiDma_Init(void);
 
 /* True when no transfer is in flight and the driver can accept a new one. */
@@ -49,11 +51,12 @@ bool SpiDma_IsReady(void);
 /* Poll until the driver becomes ready. Returns SPI_DMA_ERR_TIMEOUT on expiry. */
 SpiDma_Status SpiDma_WaitReady(uint32_t timeout_ms);
 
-/* Runtime SPI3 clock selection; the actual prescalers live in spi_dma.c. */
+/* Runtime SPI3 clock selection: SLOW is fixed in spi_dma.c; FAST follows the
+   CubeMX-generated prescaler captured from MX_SPI3_Init(). */
 typedef enum
 {
     SPI_DMA_CLK_SLOW = 0U,  /* card identification clock (slowest SPI3 can run) */
-    SPI_DMA_CLK_FAST = 1U   /* runtime clock, identical to the CubeMX .ioc default */
+    SPI_DMA_CLK_FAST = 1U   /* runtime clock, follows the CubeMX .ioc prescaler */
 } SpiDma_Clock;
 
 /* Switch the SPI3 baud-rate prescaler at runtime. Foreground context only,

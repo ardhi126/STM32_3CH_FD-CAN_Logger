@@ -52,6 +52,10 @@
 #include <stdint.h>
 #include <string.h>
 
+/* The CubeMX-generated SPI3 handle (main.h declares no handle externs for
+   this project; the driver modules declare their own). */
+extern SPI_HandleTypeDef hspi3;
+
 /**
   * The LPUART1 logger pushes its 1024 byte ring buffer to the wire by DMA at
   * 115200 bit/s (~11.5 byte/ms) and silently drops bytes when the ring is
@@ -62,14 +66,12 @@
                                      UART_SendRaw("\r\n", 2U);         \
                                      HAL_Delay(20U); } while (0)
 
-/* SPI3 runs at 20 Mbit/s, the CubeMX default (.ioc: SPI3.BaudRatePrescaler =
-   SPI_BAUDRATEPRESCALER_8, 160 MHz / 8). Sd_Init() borrows the slow clock only
-   for card identification and switches back to this rate afterwards, so the
-   measured phases all run at full speed. SPI has no framing overhead on the
-   wire: 8 clocks per byte, so 2500000 B/s = 2441 KiB/s is the hard ceiling
-   before SD protocol overhead (CMD17/CMD24, data tokens, CRC16) is counted. */
-#define SPD_SPI_BAUD            20000000UL
-#define SPD_WIRE_KIBPS          ((SPD_SPI_BAUD / 8UL) / 1024UL)   /* 2441 */
+/* SPI3 runs at the runtime rate CubeMX generates from the .ioc
+   (SPI3.BaudRatePrescaler) into MX_SPI3_Init(); the baud is read back from
+   hspi3.Init.BaudRatePrescaler at test start, after Sd_Init() has restored it
+   from the slow identification clock. SPI has no framing overhead on the
+   wire: 8 clocks per byte, so baud / 8 is the hard ceiling before SD
+   protocol overhead (CMD17/CMD24, data tokens, CRC16) is counted. */
 
 #define SPD_TEST_BYTES          262144UL   /* 256 KiB per direction */
 #define SPD_CHUNK_BYTES         16384UL    /* 16 KiB = 32 sectors per call */
@@ -105,6 +107,11 @@ static FATFS   s_fs;     /* work area for the on-demand mount only */
 static char    s_path[SPD_PATH_MAX];
 static unsigned int s_errors;
 
+/* SPI3 wire baud and its KiB/s ceiling, derived at test start from the
+   CubeMX-generated prescaler (see spd_clock_baud()). */
+static uint32_t s_spi_baud;    /* bits/s on the SPI3 wire */
+static uint32_t s_wire_kibps;  /* baud / 8 / 1024 */
+
 /* ------------------------------------------------------------------------- */
 /* Helpers                                                                   */
 /* ------------------------------------------------------------------------- */
@@ -121,13 +128,27 @@ static uint32_t spd_cycles_now(void)
     return DWT->CYCCNT;
 }
 
+/* Derive the SPI3 wire baud from the CubeMX-generated prescaler. The HAL
+   encodes the BR field as (log2(prescaler) - 1) << 3, so the divide ratio is
+   1U << ((br >> 3) + 1): /4 -> br 0x08 -> 4, /8 -> br 0x10 -> 8, /256 ->
+   br 0x38 -> 256. Sd_Init() has already restored the prescaler to the .ioc
+   value after the slow identification phase. */
+static void spd_clock_baud(void)
+{
+    uint32_t br  = hspi3.Init.BaudRatePrescaler;
+    uint32_t div = 1UL << ((br >> 3U) + 1U);
+
+    s_spi_baud   = HAL_RCC_GetPCLK1Freq() / div;
+    s_wire_kibps = (s_spi_baud / 8UL) / 1024UL;
+}
+
 /* One result line; bytes/ms -> KiB/s and percent of the SPI3 wire ceiling. */
 static void spd_report(const char *label, uint32_t bytes, uint32_t cycles)
 {
     uint32_t ms    = cycles / (SystemCoreClock / 1000UL);
     uint32_t kib   = bytes / 1024UL;
     uint32_t kibps = (ms > 0UL) ? ((kib * 1000UL) / ms) : 0UL;
-    uint32_t pct   = (kibps * 100UL) / SPD_WIRE_KIBPS;
+    uint32_t pct   = (kibps * 100UL) / s_wire_kibps;
 
     SPD_LOG("[SPD] %-16s %5lu B, %4lu ms, %3lu KiB/s, %3lu%% of wire max",
             label, (unsigned long)bytes, (unsigned long)ms,
@@ -423,6 +444,7 @@ void SdSpeed_Test(const char *root_path)
     bool write_ok;
 
     s_errors = 0U;
+    spd_clock_baud();
 
     /* Build "0:/SPEED.BIN" from the caller's volume path. */
     n = strlen(root_path);
@@ -435,8 +457,8 @@ void SdSpeed_Test(const char *root_path)
 
     SPD_LOG("[SPD] ==== SD card speed test ====");
     SPD_LOG("[SPD] SPI3 %lu kbit/s -> wire max %lu KiB/s, %lu KiB per direction",
-            (unsigned long)(SPD_SPI_BAUD / 1000UL),
-            (unsigned long)SPD_WIRE_KIBPS,
+            (unsigned long)(s_spi_baud / 1000UL),
+            (unsigned long)s_wire_kibps,
             (unsigned long)(SPD_TEST_BYTES / 1024UL));
 
     if (!Sd_IsReady()) {
