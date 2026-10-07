@@ -1,0 +1,72 @@
+# ============================================================================
+# STM32_3CH_CAN-FD_Logger - C / STM32CubeMX / CMake
+#
+# The firmware sources (Core/, Drivers/, FATFS/, Middlewares/), the .ioc file,
+# the linker script (STM32G474xx_FLASH.ld), startup_stm32g474xx.s, the CMake
+# build files (CMakeLists.txt, CMakePresets.json, cmake/) and .clangd are all
+# committed. Only generated build output and local tool/IDE state are ignored.
+# ============================================================================
+
+# ---------- CMake build output (root-level and build/) ----------
+/build/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+Makefile
+compile_commands.json
+
+# ---------- C / embedded toolchain artifacts ----------
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.axf
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.su          # GCC -fstack-usage output
+*.d           # compiler dependency files
+*.gcda
+*.gcno
+*.gcov
+*.i
+*.ii
+
+# ---------- STM32CubeMX / STM32CubeIDE / ST VS Code extension ----------
+.mxproject
+.settings/
+.project
+.cproject
+*.launch
+.launches/
+/Debug/
+/Release/
+
+# ---------- VS Code (local, machine-specific paths) ----------
+.vscode/
+*.code-workspace
+*.code-profile
+
+# ---------- JetBrains CLion / Visual Studio ----------
+.idea/
+*.iml
+.vs/
+*.user
+*.suo
+
+# ---------- Logs and temporary files ----------
+*.log
+*.tmp
+.~lock.*
+
+# ---------- OS ----------
+.DS_Store
+Thumbs.db
+desktop.ini
