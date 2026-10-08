@@ -1,5 +1,7 @@
 #include "main.h"
 #include "uart.h"
+#include <stdint.h>
+#include "CAN.h"
 
 extern FDCAN_HandleTypeDef hfdcan1;
 FDCAN_RxHeaderTypeDef RxHeader;
@@ -13,6 +15,22 @@ uint32_t rx_loss_blink_until = 0U;
 uint32_t last_led_toggle_tick = 0U;
 uint32_t last_report_tick;
 
+uint8_t res = 0U;
+
+#pragma pack(push, 1)
+typedef struct {
+    uint64_t timestamp_us; // CAN timestamp 8 bytes
+    uint32_t id;           // CAN id 4 bytes
+    uint8_t dlc;           // CAN Lenght 1 byte (0-64)
+    uint8_t bus_id;        // CAN BUS id 1 byte (e.g., 1, 2, or 3)
+    uint8_t data[64];      // CAN Payload 64 bytes for CAN FD
+    uint8_t is_rtr;        // CAN Remote flag 1 byte
+} CanFrame;                // Total: 79 bytes
+#pragma pack(pop)
+
+CanFrame buffA[512];
+CanFrame buffB[512];
+
 void initCAN(){
     txHeader.Identifier          = 123;
     txHeader.IdType              = FDCAN_STANDARD_ID;
@@ -24,18 +42,21 @@ void initCAN(){
     txHeader.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
     txHeader.MessageMarker       = 0U;
 
-    /* Configure global filter:
+    /* 
+    Configure global filter:
     No filter, accept all 
     */
-    if (HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE) != HAL_OK)
+    res = HAL_FDCAN_ConfigGlobalFilter(&hfdcan1, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_ACCEPT_IN_RX_FIFO0, FDCAN_FILTER_REMOTE, FDCAN_FILTER_REMOTE);
+    if ( res != HAL_OK)
     {
-    Error_Handler();
+      UART_Printf("[CAN 1] Filter Config Fail: %d \r\n", res);
     }
 
-    /*##-2 Start FDCAN controller (continuous listening CAN bus) ##############*/
-    if (HAL_FDCAN_Start(&hfdcan1) != HAL_OK)
+    /* Start FDCAN controller */
+    res = HAL_FDCAN_Start(&hfdcan1);
+    if ( res != HAL_OK)
     {
-    Error_Handler();
+      UART_Printf("[CAN 1] Start CAN 1 Fail: %d \r\n", res);
     }
     
     last_report_tick = HAL_GetTick();
@@ -86,4 +107,8 @@ void testCAN(){
 
       last_report_tick = current_tick;
     }
+}
+
+void loopCAN(){
+  
 }

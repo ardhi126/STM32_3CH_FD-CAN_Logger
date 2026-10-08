@@ -3,7 +3,7 @@
 
 void initCAN();
 void testCAN();
-
+void loopCAN();
 
 
 #endif

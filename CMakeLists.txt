@@ -47,17 +47,16 @@ target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
 target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user sources here
     Core/Src/uart.c
-    Core/Src/testing.c
     Core/Src/spi_dma.c
     Core/Src/sd_card.c
-    Core/Src/fatfs_test.c
-    Core/Src/sd_speed_test.c
+    app/app.c
 
 )
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
+    app
 
 )
 

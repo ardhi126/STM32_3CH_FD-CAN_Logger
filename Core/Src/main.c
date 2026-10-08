@@ -22,19 +22,8 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-#include "stm32g4xx.h"
-#include "stm32g4xx_hal.h"
-#include "stm32g4xx_hal_fdcan.h"
-#include "stm32g4xx_hal_gpio.h"
-#include "stm32g4xx_hal_spi.h"
 #include "uart.h"
-#include <stdint.h>
-#include <string.h>
-#include "testing.h"
-#include "spi_dma.h"
-#include "sd_card.h"
-#include "fatfs_test.h"
-#include "sd_speed_test.h"
+#include "app.h"
 
 /* USER CODE END Includes */
 
@@ -134,45 +123,19 @@ int main(void)
     Error_Handler();
   }
   /* USER CODE BEGIN 2 */
-
   UART_Printf("Setup Begin \n\r");
 
-  /* Bring up the SD card: SPI3 DMA driver first, then the block layer. The
-     SPI3 DMA handles are linked inside HAL_SPI_MspInit(), so the driver is
-     usable as soon as MX_SPI3_Init() has completed. */
-  // SpiDma_Init();
-  Sd_Init();
-  UART_Printf("SD card: %s\r\n", Sd_StatusText(Sd_LastStatus()));
+  /* Main application: 3x CAN -> ping-pong -> raw .bin on the SD card. */
+  app_init();
 
-  /* 
-  Run the FatFs API test suite once at boot. It logs every check, reports
-     its own summary and aborts (logging the SD layer status) when the volume
-     cannot be mounted. 
-  FatFs_Test_Run(USERPath);
-  UART_Printf("[TEST] done: %u passed, %u failed\r\n",
-              (unsigned)FatFs_Test_PassCount(),
-              (unsigned)FatFs_Test_FailCount());
-  */
-
-  /* Measure SD card throughput once at boot: FatFs file I/O and the raw
-     block layer, write and read, timed with the DWT cycle counter. Logs
-     "[SPD]" result lines and removes its test file. */
-  SdSpeed_Test(USERPath);
-
+  UART_Printf("Setup End, move to main loop \n\r");
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    // testCAN();
-
-    HAL_GPIO_TogglePin(LED_GPIO_Port, LED_Pin);
-    UART_Printf("[HB] running, card %s\r\n",
-                Sd_IsReady() ? "ready" : "not ready");
-
-    HAL_Delay(1000);
-
+    app_loop();
 
     /* USER CODE END WHILE */
 
