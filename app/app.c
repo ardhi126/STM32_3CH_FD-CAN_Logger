@@ -9,7 +9,7 @@
   *            acknowledges and never drives the bus. SD untouched, volume
   *            not mounted.                                         -> LED off
   *   idle     SD brought up + volume mounted + a fresh numbered LOGnnnnn.BIN
-  *            open, ready for data, but no frame seen for 1 s.      -> LED 1 Hz
+  *            open, ready for data, but no frame seen for 2 s.      -> LED 1 Hz
   *   running  same as idle while frames are arriving.               -> LED 8 Hz
   *   error    SD bring-up/mount/open/write/sync failed: log closed and
   *            volume unmounted; retried every RECONNECT_MS and on
@@ -102,8 +102,8 @@
 #define REPORT_PERIOD_MS      2000U
 #define RECONNECT_MS          2000U
 #define ERR_LOG_GAP_MS        2000U
-#define TRAFFIC_TIMEOUT_MS    1000U   /* idle after this long without a frame */
-#define IDLE_FLUSH_MS         2000U   /* quiet this long -> push partial data  */
+#define TRAFFIC_TIMEOUT_MS    2000U   /* leave RUNNING after this long without a frame */
+#define IDLE_FLUSH_MS         2000U   /* quiet this long -> push partial data          */
 #define BTN_DEBOUNCE_MS       20U    /* low must persist this long to abort a hold */
 #define BTN_HOLD_MS           1000U  /* 1 s long press triggers the action         */
 #define BTN_LOCKOUT_MS        300U   /* min gap between accepted presses            */
@@ -1175,10 +1175,17 @@ void app_loop(void)
         (void)app_sd_start();
     }
 
-    /* 4. Running/idle follow the traffic seen in the last second. */
+    /* 4. Running/idle follow the traffic seen in the trailing window. The
+          tick is re-sampled here (not the loop-top `now`) and the comparison
+          is signed: step 1 may have blocked on an SD flush while frames kept
+          arriving, so a frame newer than the sampled tick must count as live
+          traffic. With a stale `now` and an unsigned subtraction the delta
+          wrapped and the mode flapped idle/running after every flush. */
     if ((s_mode == APP_MODE_IDLE) || (s_mode == APP_MODE_RUNNING))
     {
-        if ((s_traffic_at != 0U) && ((now - s_traffic_at) < TRAFFIC_TIMEOUT_MS))
+        const uint32_t tr_now = HAL_GetTick();
+        if ((s_traffic_at != 0U) &&
+            ((int32_t)(tr_now - s_traffic_at) < (int32_t)TRAFFIC_TIMEOUT_MS))
         {
             app_set_mode(APP_MODE_RUNNING);
         }

@@ -11,7 +11,7 @@
   *            node keeps receiving without acknowledging); SD not
   *            initialized, volume not mounted                 -> LED off
   *   idle     SD brought up + volume mounted + a fresh numbered LOGnnnnn.BIN
-  *            open, ready, no frame seen for 1 s          -> LED blinks 1 Hz
+  *            open, ready, no frame seen for 2 s          -> LED blinks 1 Hz
   *   running  same as idle while frames are arriving        -> LED blinks 8 Hz
   *   error    SD bring-up/mount/open/write/sync failed: log closed, volume
   *            unmounted; retried every 2 s and on button    -> LED solid on
@@ -86,7 +86,7 @@ typedef struct __attribute__((packed))
 typedef enum
 {
     APP_MODE_STANDBY = 0,   /**< FDCAN alive (frames discarded), SD off.   */
-    APP_MODE_IDLE,          /**< Log open, ready, no CAN traffic for 1 s.  */
+    APP_MODE_IDLE,          /**< Log open, ready, no CAN traffic for 2 s.  */
     APP_MODE_RUNNING,       /**< Log open and frames arriving.             */
     APP_MODE_ERROR          /**< SD failure; auto-retry, log closed.       */
 } App_Mode;
