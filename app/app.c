@@ -24,10 +24,13 @@
   *
   * Data flow while logging:
   *   FDCAN RX FIFO 0 (3 HW slots) --ISR drain--> software ping-pong buffer
-  *   (2 x 640 packed 80-byte records) --main loop--> 100-sector multi-block
-  *   writes (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32. Each button start
-  *   opens the next unused number (FA_CREATE_NEW): sessions are never
-  *   overwritten and never appended into one file.
+  *   (2 x 640 packed 80-byte records) --main loop--> multi-block writes
+  *   (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32. Each button start opens
+  *   the next unused number (FA_CREATE_NEW): sessions are never overwritten
+  *   and never appended into one file. When the bus has been quiet for
+  *   IDLE_FLUSH_MS (2 s), whatever is still buffered in RAM is pushed to the
+  *   card and synced, so a quiet session never keeps data in RAM only - a
+  *   stop or power cut at most loses the last ~2 s of records.
   *
   * Timestamps: every FDCAN runs with its internal 16-bit timestamp counter
   * enabled. One tick is one nominal bit time, i.e. 1 us at 1 Mbit/s, so the
@@ -42,16 +45,23 @@
   *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
   *   - Capacity 2 x 640 = 1280 records (102,400 B); a full half is 51,200 B
-  *     = 100 whole 512-byte sectors, so every flush is one multi-sector
-  *     CMD25 stream (re-checked by _Static_assert below).
+  *     = 100 whole 512-byte sectors, so a flush that was not preceded by an
+  *     idle flush is one aligned multi-sector CMD25 stream (re-checked by
+  *     _Static_assert below).
+  *   - A per-half watermark (s_pp_written[]) tracks how many records of the
+  *     current half are already on the card: the idle flush appends the
+  *     fresh prefix and advances the watermark, the full-half flush only
+  *     writes the remainder - records are never written twice and the file
+  *     stays one linear stream (flush order is fixed by a PRIMASK snapshot).
   *   - All three FDCAN IT0 lines run at NVIC priority (0, 0) with BASEPRI
   *     untouched, so the producer can never be preempted by itself:
   *     single-writer state, no critical sections needed.
   *   - The FDCAN EXTI/button handlers run at the same priority and never
   *     touch this state.
   *   - Overflow policy: drop-newest + `loss` counter.
-  *   - f_sync() every SD_SYNC_EVERY-th flush: on power cut up to ~200 KiB
-  *     (~0.4 s of log) may be lost in exchange for a much higher rate.
+  *   - f_sync() every SD_SYNC_EVERY-th full flush, and after every idle
+  *     flush: on power cut up to ~200 KiB (~0.4 s) may be lost while
+  *     traffic is continuous; with the bus quiet, at most the last 2 s.
   *
   * On a stop the ISR is frozen first (s_log_open = false), then complete
   * halves and the partial tail are written, then the file is closed (f_close
@@ -93,6 +103,7 @@
 #define RECONNECT_MS          2000U
 #define ERR_LOG_GAP_MS        2000U
 #define TRAFFIC_TIMEOUT_MS    1000U   /* idle after this long without a frame */
+#define IDLE_FLUSH_MS         2000U   /* quiet this long -> push partial data  */
 #define BTN_DEBOUNCE_MS       20U    /* low must persist this long to abort a hold */
 #define BTN_HOLD_MS           1000U  /* 1 s long press triggers the action         */
 #define BTN_LOCKOUT_MS        300U   /* min gap between accepted presses            */
@@ -165,6 +176,11 @@ static uint8_t  s_half[PP_HALVES][PP_FRAMES * sizeof(CanLogRecord)];
 static volatile bool s_half_full[PP_HALVES];
 static volatile uint32_t s_pp_half;
 static volatile uint32_t s_pp_cnt;
+/* Records of each half already appended to the file (consumer-owned). The
+   idle flush writes a prefix and advances this watermark; the full-half
+   flush then only writes the remainder, so records are never written twice
+   and the file stays one linear stream. */
+static uint32_t s_pp_written[PP_HALVES];
 
 /* --- Log file / mount (owned by app_loop; s_log_open gates the ISR) --- */
 static FATFS    s_fs;
@@ -578,36 +594,101 @@ static bool app_log_write(const void *buf, uint32_t bytes)
     return false;
 }
 
-/* Flush one complete half (consumer side; may run concurrently with the ISR
-   filling the other half - single-writer per half). */
-static void app_flush_half(uint32_t h)
+/* Append the unwritten remainder of a completed half ([wm, PP_FRAMES)) and
+   recycle it. Consumer side; may run while the ISR fills the other half -
+   single-writer per half. */
+static void app_flush_completed(uint32_t h, uint32_t wm)
 {
-    const uint32_t bytes = PP_FRAMES * sizeof(CanLogRecord);
+    if (s_log_open && (wm < PP_FRAMES))
+    {
+        s_flush_count++;
+        if (app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
+                          (PP_FRAMES - wm) * sizeof(CanLogRecord)))
+        {
+            if ((s_flush_count % SD_SYNC_EVERY) == 0U)
+            {
+                const FRESULT fr = f_sync(&s_fil);
+                if (fr != FR_OK)
+                {
+                    app_sd_report("sync", fr, 0U, 0U);
+                    app_enter_error();
+                }
+            }
+        }
+        else
+        {
+            app_enter_error();
+        }
+    }
+    s_half_full[h]  = false;
+    s_pp_written[h] = 0U;               /* half recycled for the next segment */
+}
 
+/* Idle flush: append the fresh prefix [wm, cnt) of the active half once the
+   bus has been quiet, then sync so a power cut at most loses the last
+   <IDLE_FLUSH_MS of records. Runs while the ISR may still be appending;
+   slots below the snapshot count are never touched by the producer again. */
+static void app_flush_partial(uint32_t h, uint32_t cnt, uint32_t wm)
+{
     if (!s_log_open)
     {
-        s_half_full[h] = false;
-        return;
+        return;                         /* a stop raced us; stop drains the rest */
     }
-
-    s_flush_count++;
-    if (app_log_write(&s_half[h][0], bytes))
+    if (app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
+                      (cnt - wm) * sizeof(CanLogRecord)))
     {
-        if ((s_flush_count % SD_SYNC_EVERY) == 0U)
+        s_pp_written[h] = cnt;
+        const FRESULT fr = f_sync(&s_fil);
+        if (fr != FR_OK)
         {
-            const FRESULT fr = f_sync(&s_fil);
-            if (fr != FR_OK)
-            {
-                app_sd_report("sync", fr, 0U, 0U);
-                app_enter_error();
-            }
+            app_sd_report("sync", fr, 0U, 0U);
+            app_enter_error();
         }
     }
     else
     {
         app_enter_error();
     }
-    s_half_full[h] = false;
+}
+
+/* One flush step per loop iteration. A short PRIMASK snapshot decides what
+   to write and in which order - completed halves first, then (only when the
+   bus has been quiet >= IDLE_FLUSH_MS) the active half's fresh prefix - so
+   a half rotation can never put a later segment's records into the file out
+   of order. The writes themselves run with interrupts enabled, so the ISR
+   keeps draining the bus while a multi-block write is in flight. */
+static void app_flush_pending(bool do_idle)
+{
+    uint32_t full[PP_HALVES];
+    uint32_t wm[PP_HALVES];
+    uint32_t active;
+    uint32_t cnt;
+    uint32_t primask;
+    uint32_t h;
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+    for (h = 0U; h < PP_HALVES; h++)
+    {
+        full[h] = s_half_full[h];
+        wm[h]   = s_pp_written[h];
+    }
+    active = s_pp_half;
+    cnt    = s_pp_cnt;
+    __set_PRIMASK(primask);
+
+    for (h = 0U; h < PP_HALVES; h++)
+    {
+        if (full[h])
+        {
+            app_flush_completed(h, wm[h]);
+        }
+    }
+
+    if (do_idle && (cnt > wm[active]))
+    {
+        app_flush_partial(active, cnt, wm[active]);
+    }
 }
 
 /* "LOGddddd.BIN" (8.3, _USE_LFN == 0) -> number, if it matches exactly. */
@@ -752,6 +833,8 @@ static bool app_sd_start(void)
     s_pp_cnt  = 0U;
     s_half_full[0] = false;
     s_half_full[1] = false;
+    s_pp_written[0] = 0U;
+    s_pp_written[1] = 0U;
     s_frame_total  = 0U;
     s_loss_total   = 0U;
     s_byte_total   = 0U;
@@ -789,14 +872,28 @@ static void app_stop_log(void)
     {
         if (s_half_full[h])
         {
-            ok = app_log_write(&s_half[h][0], PP_FRAMES * sizeof(CanLogRecord));
+            const uint32_t wm = s_pp_written[h];    /* partial flushes already wrote this prefix */
+            if (wm < PP_FRAMES)
+            {
+                ok = app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
+                                   (PP_FRAMES - wm) * sizeof(CanLogRecord));
+            }
             s_half_full[h] = false;
+            s_pp_written[h] = 0U;
         }
     }
-    if (ok && (s_pp_cnt > 0U))
+    if (ok)
     {
-        const uint32_t cnt = s_pp_cnt;  /* stable: s_log_open is already false */
-        ok = app_log_write(&s_half[s_pp_half][0], cnt * sizeof(CanLogRecord));
+        /* Partial tail of the active half: only the records not yet
+           written by an idle flush. Both indices are stable here because
+           s_log_open is already false. */
+        const uint32_t wm  = s_pp_written[s_pp_half];
+        const uint32_t cnt = s_pp_cnt;
+        if (cnt > wm)
+        {
+            ok = app_log_write(&s_half[s_pp_half][wm * sizeof(CanLogRecord)],
+                               (cnt - wm) * sizeof(CanLogRecord));
+        }
     }
 
     if (s_file_open)
@@ -810,6 +907,8 @@ static void app_stop_log(void)
     s_pp_cnt  = 0U;
     s_half_full[0] = false;
     s_half_full[1] = false;
+    s_pp_written[0] = 0U;
+    s_pp_written[1] = 0U;
 
     if (ok)
     {
@@ -1055,15 +1154,16 @@ void app_init(void)
 void app_loop(void)
 {
     const uint32_t now = HAL_GetTick();
-    uint32_t h;
 
-    /* 1. Flush full halves as soon as the ISR hands one over. */
-    for (h = 0U; h < PP_HALVES; h++)
+    /* 1. Flush completed halves; also flush the partial remainder still
+          buffered in RAM once the bus has been quiet for IDLE_FLUSH_MS, so a
+          stop or power cut on a quiet session loses at most the last 2 s. */
     {
-        if (s_half_full[h])
-        {
-            app_flush_half(h);
-        }
+        const bool idle_flush =
+            ((s_mode == APP_MODE_IDLE) || (s_mode == APP_MODE_RUNNING)) &&
+            (s_traffic_at != 0U) &&
+            ((int32_t)(now - s_traffic_at) >= (int32_t)IDLE_FLUSH_MS);
+        app_flush_pending(idle_flush);
     }
 
     /* 2. Button: debounced 1 s long press applies the mode toggle. */

@@ -26,22 +26,28 @@
   *
   * Data flow while logging:
   *   FDCAN RX FIFO 0 (3 HW slots) --ISR drain--> software ping-pong buffer
-  *   (2 x 640 packed 80-byte records) --main loop--> 100-sector multi-block
-  *   writes (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32, one file per
-  *   logging session (next unused number, never overwritten/appended).
+  *   (2 x 640 packed 80-byte records) --main loop--> multi-block writes
+  *   (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32, one file per logging
+  *   session (next unused number, never overwritten/appended). After
+  *   IDLE_FLUSH_MS (2 s) without a frame the partial buffer still in RAM is
+  *   flushed and synced, so quiet sessions don't hold data in RAM only.
   *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
   *   - Capacity 2 x 640 = 1280 records (102,400 B); a full half is 51,200 B
-  *     = 100 whole 512-byte sectors, so every flush is one multi-sector
-  *     CMD25 stream.
+  *     = 100 whole 512-byte sectors (one aligned CMD25 stream when no idle
+  *     flush wrote a prefix first).
+  *   - A per-half watermark tracks which records are already on the card,
+  *     so idle and full flushes never write a record twice and the file
+  *     stays one linear stream (flush order fixed by a PRIMASK snapshot).
   *   - All three FDCAN IT0 lines run at NVIC priority (0, 0) with BASEPRI
   *     untouched, so the producer can never be preempted by itself:
   *     single-writer state, no critical sections needed.
   *   - Overflow policy: drop-newest + `loss` counter. Both halves full is
   *     impossible while app_loop keeps up (that is the definition of not
   *     keeping up), so the flag never wraps into double-bookkeeping.
-  *   - f_sync() every 4th flush (SD_SYNC_EVERY): on power cut up to
-  *     ~200 KiB may be lost, in exchange for a much higher sustained rate.
+  *   - f_sync() every 4th full flush (SD_SYNC_EVERY) and after every idle
+  *     flush: with continuous traffic a power cut can lose up to ~200 KiB,
+  *     with a quiet bus at most the last 2 s.
   *
   * Record layout (raw binary, little-endian, packed, 80 bytes):
   *     offset  size  field
