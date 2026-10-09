@@ -42,9 +42,10 @@
   *   - All three FDCAN IT0 lines run at NVIC priority (0, 0) with BASEPRI
   *     untouched, so the producer can never be preempted by itself:
   *     single-writer state, no critical sections needed.
-  *   - Overflow policy: drop-newest + `loss` counter. Both halves full is
-  *     impossible while app_loop keeps up (that is the definition of not
-  *     keeping up), so the flag never wraps into double-bookkeeping.
+  *   - Overflow policy: drop-newest + `loss` counter (split into RAM
+  *     overflow vs HW-FIFO overrun). Both halves full is impossible while
+  *     app_loop keeps up (that is the definition of not keeping up), so
+  *     the flag never wraps into double-bookkeeping.
   *   - f_sync() every 4th full flush (SD_SYNC_EVERY) and after every idle
   *     flush: with continuous traffic a power cut can lose up to ~200 KiB,
   *     with a quiet bus at most the last 2 s.

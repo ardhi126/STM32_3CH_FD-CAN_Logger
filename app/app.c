@@ -193,7 +193,10 @@ static bool     s_file_open;         /* s_fil holds an open object            */
 static volatile uint32_t s_frame_total;
 static volatile uint32_t s_bus_fr[CAN_BUS_COUNT];
 static volatile uint32_t s_traffic_at;      /* tick of last appended frame, 0 = none */
-static volatile uint32_t s_loss_total;
+static volatile uint32_t s_loss_ram;    /* ping-pong full: SD consumer too slow */
+static volatile uint32_t s_loss_fifo;   /* HW RX-FIFO0 overrun: ISR fell behind */
+static uint32_t s_loss_prev;            /* app_loop snapshots for drop notices   */
+static uint32_t s_fifo_prev;
 static uint32_t s_bus_fr_prev[CAN_BUS_COUNT];
 static uint32_t s_byte_total;
 static uint32_t s_write_errors;
@@ -395,7 +398,7 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
         const uint32_t o = h ^ 1U;      /* current half is full: hop to the other */
         if (s_half_full[o] != 0U)
         {
-            s_loss_total++;             /* consumer too slow: drop this frame */
+            s_loss_ram++;               /* consumer too slow: drop this frame */
             return;
         }
         s_pp_half = o;                  /* hand the full half over; single-writer */
@@ -450,7 +453,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_MESSAGE_LOST) != 0U)
     {
-        s_loss_total++;                 /* HW FIFO overrun: ISR fell behind */
+        s_loss_fifo++;                  /* HW FIFO overrun: ISR fell behind */
     }
 
     if ((RxFifo0ITs & FDCAN_IT_RX_FIFO0_NEW_MESSAGE) != 0U)
@@ -836,7 +839,10 @@ static bool app_sd_start(void)
     s_pp_written[0] = 0U;
     s_pp_written[1] = 0U;
     s_frame_total  = 0U;
-    s_loss_total   = 0U;
+    s_loss_ram     = 0U;
+    s_loss_fifo    = 0U;
+    s_loss_prev    = 0U;
+    s_fifo_prev    = 0U;
     s_byte_total   = 0U;
     s_flush_count  = 0U;
     s_traffic_hint_sent = false;
@@ -1051,9 +1057,11 @@ static void app_report(uint32_t now)
     }
     else
     {
-        UART_Printf("[APP] %s | %lu fr %lu B | loss %lu | err %lu",
+        UART_Printf("[APP] %s | %lu fr %lu B | loss %lu | fifo %lu | err %lu",
                     app_mode_name(s_mode), (unsigned long)s_frame_total,
-                    (unsigned long)s_byte_total, (unsigned long)s_loss_total,
+                    (unsigned long)s_byte_total,
+                    (unsigned long)(s_loss_ram + s_loss_fifo),
+                    (unsigned long)s_loss_fifo,
                     (unsigned long)s_write_errors);
     }
 
@@ -1164,6 +1172,22 @@ void app_loop(void)
             (s_traffic_at != 0U) &&
             ((int32_t)(now - s_traffic_at) >= (int32_t)IDLE_FLUSH_MS);
         app_flush_pending(idle_flush);
+    }
+
+    /* 1b. Report each frame-drop burst as it happens - the 2 s status line
+          only shows cumulative totals, which hide when a drop occurred. */
+    {
+        const uint32_t loss = s_loss_ram + s_loss_fifo;
+        const uint32_t fifo = s_loss_fifo;
+        if ((loss != s_loss_prev) || (fifo != s_fifo_prev))
+        {
+            UART_Printf("[APP] drop +%lu (ram) +%lu (hw-fifo) since last loop"
+                        " - SD write behind?\r\n",
+                        (unsigned long)(loss - s_loss_prev),
+                        (unsigned long)(fifo - s_fifo_prev));
+            s_loss_prev = loss;
+            s_fifo_prev = fifo;
+        }
     }
 
     /* 2. Button: debounced 1 s long press applies the mode toggle. */
