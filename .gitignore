@@ -66,6 +66,10 @@ compile_commands.json
 *.tmp
 .~lock.*
 
+# ---------- PC converter build / sample artifacts (source is committed) ----------
+bin_Converter_App/CANLOG.*
+bin_Converter_App/*.exe
+
 # ---------- OS ----------
 .DS_Store
 Thumbs.db
