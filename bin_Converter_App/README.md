@@ -20,7 +20,7 @@ Packed little-endian record, 80 bytes (from the logger's `CanLogRecord`):
 
 | offset | size | field         | notes                                  |
 |-------:|-----:|---------------|----------------------------------------|
-| 0      | 8    | timestamp_us  | FDCAN HW RX ts (1 us at 1 Mbit/s), relative to session start |
+| 0      | 8    | timestamp_us  | receive time in us (FDCAN hardware capture, session-relative) |
 | 8      | 4    | id            | arbitration ID (standard/extended)     |
 | 12     | 1    | dlc           | payload byte count 0..64               |
 | 13     | 1    | bus_id        | 1, 2 or 3 (FDCAN instance)             |
@@ -109,13 +109,13 @@ Verified against:
 
 Single thread, `-O3 -march=native`, Windows build on this machine:
 
-| input                            | CSV        | ASC        |
-|----------------------------------|-----------:|-----------:|
-| CANLOG.BIN – 52 MB / 660,480 rec | 0.14 s     | 0.22 s     |
-| test capture – 1.58 GB / 20 M rec | ~3.6 s    | ~3.1 s     |
+| input                              | CSV        | ASC        |
+|------------------------------------|-----------:|-----------:|
+| CANLOG.BIN – 52.8 MB / 660,480 rec | 0.089 s    | 0.093 s    |
+| test capture – 160 MB / 2 M rec    | 0.243 s    | 0.228 s    |
 
-≈ 4–6.5 million records/s (the 20 M-record run is I/O bound on a spinning
-disk). The hot loop does no 64-bit division: timestamps are split through a
+≈ 7–9 million records/s (the larger run is I/O bound on the output file).
+The hot loop does no 64-bit division: timestamps are split through a
 `double` path that is exact for every value ≤ 2^53 (hundreds of years in
 microseconds) and falls back to an integer path beyond that.
 
@@ -134,7 +134,8 @@ Linux / macOS:
 make          # produces ./canlog2csv
 ```
 
-A ready-to-use `canlog2csv.exe` is included.
+`build.bat` produces `canlog2csv.exe` next to the sources (the binary itself
+is not tracked in git).
 
 ## Test helpers (need Perl / Python)
 
