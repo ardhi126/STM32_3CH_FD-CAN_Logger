@@ -33,15 +33,19 @@
   *   stop or power cut at most loses the last ~2 s of records.
   *
   * Timestamps: every FDCAN runs with its internal 16-bit timestamp counter
-  * enabled. One tick is one nominal bit time, i.e. 1 us at 1 Mbit/s, so the
+  * enabled. One tick is one nominal bit time (2 us at 500 kbit/s), so the
   * capture at start-of-frame is far finer than the SysTick millisecond. The
-  * SysTick handler (app_tick_hook, see stm32g4xx_it.c) samples each counter
-  * at every ms boundary; the RX ISR reconstructs an absolute microsecond
-  * receive time from that anchor and the frame's capture, shared by all
-  * three buses and free of any 16-bit wrap tracking. The origin is latched
-  * at the button press (s_ts_epoch_us), so recorded timestamps start at 0
-  * for each session rather than counting from boot, and no timestamp is
-  * produced in standby (frames there are discarded).
+  * SysTick handler (app_tick_hook, see stm32g4xx_it.c) turns each counter
+  * into a free-running microsecond timebase by accumulating its deltas. It
+  * does not anchor to HAL_GetTick(): SysTick is the lowest-priority
+  * exception, the FDCAN RX ISRs delay it, and a millisecond anchor drifts
+  * against the counter enough to make reconstructed times jump backwards
+  * under load. The RX ISR extends the accumulated base with the frame's
+  * start-of-frame capture, shared by all three buses and free of any 16-bit
+  * wrap tracking. The origin is latched at the button press
+  * (s_ts_epoch_us), so recorded timestamps start at 0 for each session
+  * rather than counting from boot, and no timestamp is produced in standby
+  * (frames there are discarded).
   *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
   *   - Capacity 2 x 640 = 1280 records (102,400 B); a full half is 51,200 B
@@ -148,13 +152,17 @@ extern FDCAN_HandleTypeDef hfdcan3;
 /* --- FDCAN (fixed at compile time) --- */
 static FDCAN_HandleTypeDef *const s_can[CAN_BUS_COUNT] = { &hfdcan1, &hfdcan2, &hfdcan3 };
 static uint32_t s_ts_tick_ns[CAN_BUS_COUNT];   /* ns per FDCAN timestamp tick */
-/* Millisecond anchor sampled by app_tick_hook() from the SysTick handler:
-   the FDCAN timestamp counter value at the last ms boundary, one pair per
-   bus. Written by the SysTick exception and read by the FDCAN IT0 ISRs;
-   SysTick cannot preempt an equal-or-higher-priority FDCAN IRQ, so the pair
-   is always consistent. */
-static volatile uint32_t s_ts_anchor_ms[CAN_BUS_COUNT];
+/* Free-running microsecond timebase. app_tick_hook() (SysTick) adds every
+   counter delta to s_ts_base_us[]; s_ts_anchor_cnt[] is the counter value
+   that s_ts_base_us[] corresponds to. The pair is published under PRIMASK and
+   read by the FDCAN IT0 ISRs, which cannot be preempted by the lower-priority
+   SysTick, so it is always consistent. Driving the timebase from the counter
+   instead of HAL_GetTick() keeps it monotonic when the RX ISRs delay SysTick
+   by hundreds of microseconds. */
+static volatile uint64_t s_ts_base_us[CAN_BUS_COUNT];
 static volatile uint16_t s_ts_anchor_cnt[CAN_BUS_COUNT];
+static uint16_t s_ts_prev_cnt[CAN_BUS_COUNT];  /* SysTick hook only */
+static uint32_t s_ts_rem_ns[CAN_BUS_COUNT];    /* sub-us remainder, hook only */
 static volatile bool     s_tick_ready;
 /* Session origin: record timestamps are relative to the moment logging
    started (button press), not to boot. Written in app_sd_start() before
@@ -240,11 +248,10 @@ static uint32_t app_ts_tick_ns(const FDCAN_HandleTypeDef *h)
    moment logging starts, so the recorded timestamps are session-relative. */
 static uint64_t app_ts_now_us(uint32_t bus)
 {
-    uint32_t anchor_ms;
+    uint64_t base_us;
     uint16_t anchor_cnt;
     uint32_t primask;
     int32_t dt;
-    int64_t now;
 
     if (!s_tick_ready)
     {
@@ -253,15 +260,17 @@ static uint64_t app_ts_now_us(uint32_t bus)
 
     primask = __get_PRIMASK();
     __disable_irq();
-    anchor_ms  = s_ts_anchor_ms[bus];
+    base_us    = s_ts_base_us[bus];
     anchor_cnt = s_ts_anchor_cnt[bus];
     __set_PRIMASK(primask);
 
     dt = (int32_t)(int16_t)((uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[bus]) -
                             anchor_cnt);
-    now = ((int64_t)anchor_ms * 1000) +
-          (((int64_t)dt * (int64_t)s_ts_tick_ns[bus]) / 1000);
-    return (now < 0) ? 0U : (uint64_t)now;
+    if (dt < 0)
+    {
+        dt = 0;                         /* counter wrapped/behind: base is enough */
+    }
+    return base_us + (uint64_t)(((int64_t)dt * (int64_t)s_ts_tick_ns[bus]) / 1000);
 }
 
 static const char *app_mode_name(App_Mode m)
@@ -412,7 +421,18 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
 
         rec->timestamp_us = timestamp_us;
         rec->id           = hdr->Identifier;
-        rec->dlc          = (uint8_t)s_dlc_bytes[hdr->DataLength >> 16];
+        {
+            /* HAL_FDCAN_GetRxMessage() already returns the DLC *code* in
+               hdr->DataLength (it shifts the RX element's DLC field down to
+               0..15, see stm32g4xx_hal_fdcan.c), so do not shift it again.
+               The old `>> 16` turned every frame into DLC 0. */
+            uint32_t dlc_code = hdr->DataLength;
+            if (dlc_code > 15U)
+            {
+                dlc_code = 15U;
+            }
+            rec->dlc = s_dlc_bytes[dlc_code];
+        }
         rec->bus_id       = (uint8_t)(bus_idx + 1U);
         rec->brs          = (hdr->BitRateSwitch != 0U) ? 1U : 0U;
         rec->is_rtr       = (hdr->RxFrameType == FDCAN_REMOTE_FRAME) ? 1U : 0U;
@@ -461,13 +481,14 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
         FDCAN_RxHeaderTypeDef hdr;
         uint8_t data[64];
         /* Place each frame's start-of-frame capture on the microsecond
-           timeline using the millisecond anchor sampled at the last SysTick
-           (app_tick_hook): frame time = anchor_ms * 1000 + (capture -
-           anchor) * tick. The signed 16-bit difference is exact while the
-           frame is within 32.7 ms of that anchor, which always holds here
-           (one anchor per ms and only microseconds of ISR latency). The
-           result is then made relative to the session origin (button press). */
-        const uint32_t anchor_ms  = s_ts_anchor_ms[bus];
+           timeline using the anchor published by app_tick_hook(): frame time
+           = base_us + (capture - anchor_cnt) * tick. The base is a
+           counter-driven microsecond timebase, so it does not jump backwards
+           when SysTick is delayed. The signed 16-bit difference is exact
+           while the frame is within 32.7 ms of the anchor (one anchor per ms
+           and only microseconds of ISR latency). The result is then made
+           relative to the session origin (button press). */
+        const uint64_t base_us    = s_ts_base_us[bus];
         const uint16_t anchor_cnt = s_ts_anchor_cnt[bus];
         const uint32_t tick_ns    = s_ts_tick_ns[bus];
         const bool     logging    = s_log_open;
@@ -484,7 +505,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
             {
                 const int32_t dt =
                     (int32_t)(int16_t)((uint16_t)hdr.RxTimestamp - anchor_cnt);
-                int64_t ts = ((int64_t)anchor_ms * 1000) +
+                int64_t ts = (int64_t)base_us +
                              (((int64_t)dt * (int64_t)tick_ns) / 1000);
 
                 ts -= (int64_t)s_ts_epoch_us;
@@ -510,15 +531,17 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
     }
 }
 
-/* SysTick hook (called from SysTick_Handler immediately after HAL_IncTick(),
-   i.e. just after the millisecond advanced). Samples every FDCAN hardware
-   timestamp counter at the ms boundary: those (ms, counter) pairs are the
-   anchors the RX ISR uses to turn a start-of-frame capture into an absolute
-   microsecond time. Runs in an exception, so it must stay tiny. */
+/* SysTick hook (called from SysTick_Handler immediately after HAL_IncTick()).
+   Advances every FDCAN's free-running microsecond timebase by the number of
+   timestamp-counter ticks since the previous call, then publishes the
+   (base_us, counter) anchor the RX ISR uses to place a start-of-frame
+   capture on that timeline. Advancing from the counter - not from
+   HAL_GetTick() - keeps the timebase monotonic even though the
+   lower-priority SysTick is delayed by the FDCAN RX ISRs. Runs in an
+   exception, so it must stay tiny. */
 void app_tick_hook(void)
 {
     uint32_t i;
-    uint32_t ms;
     uint32_t primask;
 
     if (!s_tick_ready)
@@ -526,17 +549,23 @@ void app_tick_hook(void)
         return;
     }
 
-    ms = HAL_GetTick();
-
     /* FDCAN IT0 has priority 0 and can preempt this SysTick handler (prio
-       15), so publish the (ms, counter) pairs with interrupts masked to keep
-       each pair consistent. The section is a few register reads/writes. */
+       15), so publish the (base, counter) pairs with interrupts masked to
+       keep each pair consistent. The section is a few register reads/writes
+       and one multiply/divide per bus. */
     primask = __get_PRIMASK();
     __disable_irq();
     for (i = 0U; i < CAN_BUS_COUNT; i++)
     {
-        s_ts_anchor_ms[i]  = ms;
-        s_ts_anchor_cnt[i] = (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+        const uint16_t cnt = (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+        const uint16_t dc  = (uint16_t)(cnt - s_ts_prev_cnt[i]);
+        const uint32_t ns  = s_ts_rem_ns[i] +
+                             ((uint32_t)dc * s_ts_tick_ns[i]);
+
+        s_ts_prev_cnt[i]   = cnt;
+        s_ts_base_us[i]   += (uint64_t)(ns / 1000U);
+        s_ts_rem_ns[i]     = ns % 1000U;
+        s_ts_anchor_cnt[i] = cnt;
     }
     __set_PRIMASK(primask);
 }
@@ -1146,11 +1175,16 @@ void app_init(void)
         }
     }
 
-    /* Seed the timestamp anchors, then let the SysTick hook keep them fresh. */
+    /* Seed every timebase at its current counter value, then let the SysTick
+       hook advance it. */
     for (i = 0U; i < CAN_BUS_COUNT; i++)
     {
-        s_ts_anchor_ms[i]  = HAL_GetTick();
-        s_ts_anchor_cnt[i] = (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+        const uint16_t cnt = (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+
+        s_ts_base_us[i]    = 0U;
+        s_ts_prev_cnt[i]   = cnt;
+        s_ts_rem_ns[i]     = 0U;
+        s_ts_anchor_cnt[i] = cnt;
     }
     s_tick_ready = true;
 
