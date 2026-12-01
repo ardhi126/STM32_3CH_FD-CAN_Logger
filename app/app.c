@@ -24,8 +24,8 @@
   *
   * Data flow while logging:
   *   FDCAN RX FIFO 0 (3 HW slots) --ISR drain--> software ping-pong buffer
-  *   (2 x 640 packed 80-byte records) --main loop--> multi-block writes
-  *   (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32. Each button start opens
+  *   (2 x 51,200-byte halves) --main loop--> multi-block writes (CMD25) to a
+  *   fresh 0:/LOGnnnnn.BIN on FAT32. Each button start opens
   *   the next unused number (FA_CREATE_NEW): sessions are never overwritten
   *   and never appended into one file. When the bus has been quiet for
   *   IDLE_FLUSH_MS (2 s), whatever is still buffered in RAM is pushed to the
@@ -48,15 +48,12 @@
   * (frames there are discarded).
   *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
-  *   - Capacity 2 x 640 = 1280 records (102,400 B); a full half is 51,200 B
-  *     = 100 whole 512-byte sectors, so a flush that was not preceded by an
-  *     idle flush is one aligned multi-sector CMD25 stream (re-checked by
-  *     _Static_assert below).
-  *   - A per-half watermark (s_pp_written[]) tracks how many records of the
-  *     current half are already on the card: the idle flush appends the
-  *     fresh prefix and advances the watermark, the full-half flush only
-  *     writes the remainder - records are never written twice and the file
-  *     stays one linear stream (flush order is fixed by a PRIMASK snapshot).
+  *   - Capacity is 2 x 51,200 bytes. A record is 16 bytes of metadata plus
+  *     its payload (24 bytes for an 8-byte classic CAN frame). Records never
+  *     cross a half boundary; unused space at the end of a half is discarded.
+  *   - A per-half byte watermark tracks prefixes already on the card: idle
+  *     flushes append the fresh prefix and full-half flushes write only the
+  *     remainder. Flush order is fixed by a PRIMASK snapshot.
   *   - All three FDCAN IT0 lines run at NVIC priority (0, 0) with BASEPRI
   *     untouched, so the producer can never be preempted by itself:
   *     single-writer state, no critical sections needed.
@@ -64,8 +61,8 @@
   *     touch this state.
   *   - Overflow policy: drop-newest + `loss` counter.
   *   - f_sync() every SD_SYNC_EVERY-th full flush, and after every idle
-  *     flush: on power cut up to ~200 KiB (~0.4 s) may be lost while
-  *     traffic is continuous; with the bus quiet, at most the last 2 s.
+  *     flush: on power cut up to ~200 KiB of compact data may be unsynced
+  *     while traffic is continuous; with the bus quiet, at most the last 2 s.
   *
   * On a stop the ISR is frozen first (s_log_open = false), then complete
   * halves and the partial tail are written, then the file is closed (f_close
@@ -100,8 +97,10 @@
 
 #define CAN_BUS_COUNT   3U    /* FDCAN1/2/3, bus_id = index + 1 */
 #define PP_HALVES       2U    /* ping-pong halves */
-#define PP_FRAMES       640U  /* records per half; 640 * 80 B = 51,200 B = 100 sectors */
+#define PP_HALF_BYTES   51200U /* 100 sectors per half */
 #define SD_SYNC_EVERY   4U    /* f_sync() every 4th flush; power-cut loss <= ~200 KiB */
+#define LOG_HEADER_SIZE 16U
+#define LOG_RECORD_HEADER_SIZE 16U
 
 #define REPORT_PERIOD_MS      2000U
 #define RECONNECT_MS          2000U
@@ -125,10 +124,18 @@
    bit time, so this clock plus the nominal timing gives the tick in ns. */
 #define APP_FDCAN_KER_HZ      80000000U
 
-_Static_assert(sizeof(CanLogRecord) == 80U,
-               "record must stay packed at 80 bytes");
-_Static_assert((PP_FRAMES * sizeof(CanLogRecord)) % 512U == 0U,
-               "a full half must be a whole number of SD sectors");
+_Static_assert((PP_HALF_BYTES % 512U) == 0U,
+               "half capacity must be a whole number of SD sectors");
+_Static_assert((PP_HALF_BYTES >= (LOG_RECORD_HEADER_SIZE + 64U)),
+               "a half must fit the largest CAN FD record");
+
+/* New captures start with this header. Record fields are little-endian:
+   timestamp_us (8), id (4), dlc, bus_id, brs, is_rtr, then `dlc` payload
+   bytes for data frames (zero payload bytes for remote frames). */
+static const uint8_t s_log_header[LOG_HEADER_SIZE] = {
+    'C', 'A', 'N', 'L', 'O', 'G', 'V', '2',
+    2U, 0U, LOG_HEADER_SIZE, 0U, 0U, 0U, 0U, 0U
+};
 
 /* 16 CAN DLC codes (0..15) -> payload byte count (CAN FD table). */
 static const uint8_t s_dlc_bytes[16] = {
@@ -180,11 +187,11 @@ static uint32_t s_btn_low_at;        /* tick a low was first seen during a hold 
 static uint32_t s_btn_lockout;
 
 /* --- Ping-pong (producer = FDCAN IT0 ISRs, consumer = app_loop) --- */
-static uint8_t  s_half[PP_HALVES][PP_FRAMES * sizeof(CanLogRecord)];
+static uint8_t  s_half[PP_HALVES][PP_HALF_BYTES];
 static volatile bool s_half_full[PP_HALVES];
 static volatile uint32_t s_pp_half;
-static volatile uint32_t s_pp_cnt;
-/* Records of each half already appended to the file (consumer-owned). The
+static volatile uint32_t s_half_used[PP_HALVES];
+/* Bytes of each half already appended to the file (consumer-owned). The
    idle flush writes a prefix and advances this watermark; the full-half
    flush then only writes the remainder, so records are never written twice
    and the file stays one linear stream. */
@@ -392,6 +399,12 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
                               const uint8_t *data, uint64_t timestamp_us)
 {
     uint32_t h;
+    uint32_t used;
+    uint32_t dlc_code;
+    uint32_t payload_len;
+    uint32_t record_len;
+    uint32_t i;
+    bool is_rtr;
 
     /* Standby / error: dummy consumer. The caller already drained the frame
        out of the HW FIFO; drop it here without touching any ping-pong state,
@@ -401,63 +414,58 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
         return;
     }
 
-    h = s_pp_half;
-    if (s_half_full[h] != 0U)
+    dlc_code = hdr->DataLength;
+    if (dlc_code > 15U)
     {
-        const uint32_t o = h ^ 1U;      /* current half is full: hop to the other */
+        dlc_code = 15U;
+    }
+    payload_len = s_dlc_bytes[dlc_code];
+    is_rtr = (hdr->RxFrameType == FDCAN_REMOTE_FRAME);
+    record_len = LOG_RECORD_HEADER_SIZE + (is_rtr ? 0U : payload_len);
+
+    h = s_pp_half;
+    used = s_half_used[h];
+    if ((s_half_full[h] != 0U) || ((PP_HALF_BYTES - used) < record_len))
+    {
+        const uint32_t o = h ^ 1U;
+
+        s_half_full[h] = true;
         if (s_half_full[o] != 0U)
         {
             s_loss_ram++;               /* consumer too slow: drop this frame */
             return;
         }
-        s_pp_half = o;                  /* hand the full half over; single-writer */
+        s_pp_half = o;
         h = o;
-        s_pp_cnt = 0U;
+        used = s_half_used[h];
     }
 
+    /* Serialize directly into the active half; only the bytes the frame
+       carries are copied. Multibyte fields remain little-endian on disk. */
+    for (i = 0U; i < 8U; i++)
     {
-        CanLogRecord *rec =
-            (CanLogRecord *)&s_half[h][(s_pp_cnt % PP_FRAMES) * sizeof(CanLogRecord)];
-
-        rec->timestamp_us = timestamp_us;
-        rec->id           = hdr->Identifier;
+        s_half[h][used + i] = (uint8_t)(timestamp_us >> (i * 8U));
+    }
+    for (i = 0U; i < 4U; i++)
+    {
+        s_half[h][used + 8U + i] = (uint8_t)(hdr->Identifier >> (i * 8U));
+    }
+    s_half[h][used + 12U] = (uint8_t)payload_len;
+    s_half[h][used + 13U] = (uint8_t)(bus_idx + 1U);
+    s_half[h][used + 14U] = (hdr->BitRateSwitch != 0U) ? 1U : 0U;
+    s_half[h][used + 15U] = is_rtr ? 1U : 0U;
+    if (!is_rtr)
+    {
+        for (i = 0U; i < payload_len; i++)
         {
-            /* HAL_FDCAN_GetRxMessage() already returns the DLC *code* in
-               hdr->DataLength (it shifts the RX element's DLC field down to
-               0..15, see stm32g4xx_hal_fdcan.c), so do not shift it again.
-               The old `>> 16` turned every frame into DLC 0. */
-            uint32_t dlc_code = hdr->DataLength;
-            if (dlc_code > 15U)
-            {
-                dlc_code = 15U;
-            }
-            rec->dlc = s_dlc_bytes[dlc_code];
-        }
-        rec->bus_id       = (uint8_t)(bus_idx + 1U);
-        rec->brs          = (hdr->BitRateSwitch != 0U) ? 1U : 0U;
-        rec->is_rtr       = (hdr->RxFrameType == FDCAN_REMOTE_FRAME) ? 1U : 0U;
-        {
-            /* HAL only fills the valid DLC bytes of `data[]`; write a full
-               64-byte payload with zeros past the DLC so records are
-               deterministic and analysis tools see padding, not stack. */
-            uint32_t i;
-            for (i = 0U; i < 64U; i++)
-            {
-                rec->data[i] = (i < rec->dlc) ? data[i] : 0U;
-            }
+            s_half[h][used + LOG_RECORD_HEADER_SIZE + i] = data[i];
         }
     }
 
+    used += record_len;
+    s_half_used[h] = used;
     s_frame_total++;
     s_traffic_at = HAL_GetTick();       /* drives idle <-> running */
-
-    s_pp_cnt++;
-    if (s_pp_cnt >= PP_FRAMES)
-    {
-        s_half_full[h] = true;          /* consumer may flush this half now */
-        s_pp_half = h ^ 1U;
-        s_pp_cnt = 0U;
-    }
 }
 
 /* CubeMX-generated FDCANx_IT0_IRQHandler -> HAL_FDCAN_IRQHandler lands here.
@@ -626,16 +634,16 @@ static bool app_log_write(const void *buf, uint32_t bytes)
     return false;
 }
 
-/* Append the unwritten remainder of a completed half ([wm, PP_FRAMES)) and
-   recycle it. Consumer side; may run while the ISR fills the other half -
+/* Append the unwritten remainder of a completed half ([wm, used)) and recycle
+   it. Consumer side; may run while the ISR fills the other half -
    single-writer per half. */
-static void app_flush_completed(uint32_t h, uint32_t wm)
+static void app_flush_completed(uint32_t h, uint32_t used, uint32_t wm)
 {
-    if (s_log_open && (wm < PP_FRAMES))
+    if (s_log_open && (wm < used))
     {
         s_flush_count++;
-        if (app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
-                          (PP_FRAMES - wm) * sizeof(CanLogRecord)))
+        if (app_log_write(&s_half[h][wm],
+                          used - wm))
         {
             if ((s_flush_count % SD_SYNC_EVERY) == 0U)
             {
@@ -652,24 +660,24 @@ static void app_flush_completed(uint32_t h, uint32_t wm)
             app_enter_error();
         }
     }
-    s_half_full[h]  = false;
-    s_pp_written[h] = 0U;               /* half recycled for the next segment */
+    s_half_used[h] = 0U;
+    s_pp_written[h] = 0U;
+    s_half_full[h]  = false;             /* publish recycled half last */
 }
 
-/* Idle flush: append the fresh prefix [wm, cnt) of the active half once the
+/* Idle flush: append the fresh byte prefix [wm, used) of the active half once the
    bus has been quiet, then sync so a power cut at most loses the last
    <IDLE_FLUSH_MS of records. Runs while the ISR may still be appending;
-   slots below the snapshot count are never touched by the producer again. */
-static void app_flush_partial(uint32_t h, uint32_t cnt, uint32_t wm)
+   bytes below the snapshot count are never touched by the producer again. */
+static void app_flush_partial(uint32_t h, uint32_t used, uint32_t wm)
 {
     if (!s_log_open)
     {
         return;                         /* a stop raced us; stop drains the rest */
     }
-    if (app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
-                      (cnt - wm) * sizeof(CanLogRecord)))
+    if (app_log_write(&s_half[h][wm], used - wm))
     {
-        s_pp_written[h] = cnt;
+        s_pp_written[h] = used;
         const FRESULT fr = f_sync(&s_fil);
         if (fr != FR_OK)
         {
@@ -692,9 +700,9 @@ static void app_flush_partial(uint32_t h, uint32_t cnt, uint32_t wm)
 static void app_flush_pending(bool do_idle)
 {
     uint32_t full[PP_HALVES];
+    uint32_t used[PP_HALVES];
     uint32_t wm[PP_HALVES];
     uint32_t active;
-    uint32_t cnt;
     uint32_t primask;
     uint32_t h;
 
@@ -703,23 +711,23 @@ static void app_flush_pending(bool do_idle)
     for (h = 0U; h < PP_HALVES; h++)
     {
         full[h] = s_half_full[h];
+        used[h] = s_half_used[h];
         wm[h]   = s_pp_written[h];
     }
     active = s_pp_half;
-    cnt    = s_pp_cnt;
     __set_PRIMASK(primask);
 
     for (h = 0U; h < PP_HALVES; h++)
     {
         if (full[h])
         {
-            app_flush_completed(h, wm[h]);
+            app_flush_completed(h, used[h], wm[h]);
         }
     }
 
-    if (do_idle && (cnt > wm[active]))
+    if (do_idle && (used[active] > wm[active]))
     {
-        app_flush_partial(active, cnt, wm[active]);
+        app_flush_partial(active, used[active], wm[active]);
     }
 }
 
@@ -862,9 +870,10 @@ static bool app_sd_start(void)
 
     /* Reset per-session state before the ISR is allowed to append. */
     s_pp_half = 0U;
-    s_pp_cnt  = 0U;
     s_half_full[0] = false;
     s_half_full[1] = false;
+    s_half_used[0] = 0U;
+    s_half_used[1] = 0U;
     s_pp_written[0] = 0U;
     s_pp_written[1] = 0U;
     s_frame_total  = 0U;
@@ -883,6 +892,12 @@ static bool app_sd_start(void)
             s_bus_fr[i]     = 0U;
             s_bus_fr_prev[i] = 0U;
         }
+    }
+
+    if (!app_log_write(s_log_header, sizeof(s_log_header)))
+    {
+        app_enter_error();
+        return false;
     }
 
     /* Session timebase: timestamps start at 0 at the button press. Latch the
@@ -908,11 +923,12 @@ static void app_stop_log(void)
         if (s_half_full[h])
         {
             const uint32_t wm = s_pp_written[h];    /* partial flushes already wrote this prefix */
-            if (wm < PP_FRAMES)
+            const uint32_t used = s_half_used[h];
+            if (wm < used)
             {
-                ok = app_log_write(&s_half[h][wm * sizeof(CanLogRecord)],
-                                   (PP_FRAMES - wm) * sizeof(CanLogRecord));
+                ok = app_log_write(&s_half[h][wm], used - wm);
             }
+            s_half_used[h] = 0U;
             s_half_full[h] = false;
             s_pp_written[h] = 0U;
         }
@@ -922,12 +938,11 @@ static void app_stop_log(void)
         /* Partial tail of the active half: only the records not yet
            written by an idle flush. Both indices are stable here because
            s_log_open is already false. */
-        const uint32_t wm  = s_pp_written[s_pp_half];
-        const uint32_t cnt = s_pp_cnt;
-        if (cnt > wm)
+        const uint32_t wm   = s_pp_written[s_pp_half];
+        const uint32_t used = s_half_used[s_pp_half];
+        if (used > wm)
         {
-            ok = app_log_write(&s_half[s_pp_half][wm * sizeof(CanLogRecord)],
-                               (cnt - wm) * sizeof(CanLogRecord));
+            ok = app_log_write(&s_half[s_pp_half][wm], used - wm);
         }
     }
 
@@ -939,9 +954,10 @@ static void app_stop_log(void)
     (void)f_mount(NULL, LOG_DRIVE, 0);  /* unmount: card safe to remove */
 
     s_pp_half = 0U;
-    s_pp_cnt  = 0U;
     s_half_full[0] = false;
     s_half_full[1] = false;
+    s_half_used[0] = 0U;
+    s_half_used[1] = 0U;
     s_pp_written[0] = 0U;
     s_pp_written[1] = 0U;
 
