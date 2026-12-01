@@ -2,7 +2,7 @@
  * canlog2csv - fast CLI converter for CAN Logger .BIN files
  *
  * Output formats:
- *   - CSV  : timestamp_us,time_s,bus,id,dlc,brs,rtr,data
+ *   - CSV  : SavvyCAN native CSV format (version 2)
  *   - ASC  : Vector CANalyzer/CANoe ASCII log (also read by SavvyCAN,
  *            python-can, canmatrix, ...)
  *
@@ -53,7 +53,6 @@
 #define MAX_DLC    64u
 #define TWO_POW_53 9007199254740992ULL   /* every integer <= this is exact in double */
 
-static const char HEX_L[] = "0123456789abcdef";
 static const char HEX_U[] = "0123456789ABCDEF";
 
 /* ------------------------------------------------------------------ */
@@ -252,7 +251,7 @@ static void usage(FILE *fp, const char *prog)
         "  -f FMT      output format: csv | asc  (default: asc; .csv output\n"
         "              extension selects csv)\n"
         "  -b BUS      only records with this bus_id (1..3)\n"
-        "  -H          CSV: do not print the header line\n"
+        "  -H          CSV: omit header (SavvyCAN cannot read headerless output)\n"
         "  -q          quiet: no summary on stderr\n"
         "  --fd        ASC: write every frame as a CAN FD line\n"
         "              (default: FD frames are those with >8 bytes or BRS set)\n"
@@ -261,8 +260,8 @@ static void usage(FILE *fp, const char *prog)
         "  --raw-time  ASC: keep device timestamps instead of starting at 0.0\n"
         "  -h          show this help\n"
         "\n"
-        "CSV columns: timestamp_us,time_s,bus,id,dlc,brs,rtr,data\n"
-        "  time_s is seconds relative to the first record, data is lowercase hex\n"
+        "CSV columns: SavvyCAN native version 2 (Time Stamp,ID,Extended,Dir,Bus,LEN,D1...)\n"
+        "  timestamps are microseconds; CAN FD rows include an FD / FD+BRS flag\n"
         "\n"
         "ASC notes: all frames are logged as received (Rx), bus_id -> channel,\n"
         "  ESI is unknown from the logger and defaults to 0, RTR frames are\n"
@@ -454,7 +453,8 @@ int main(int argc, char **argv)
 
     if (g_fmt == FMT_CSV) {
         if (g_header)
-            fputs("timestamp_us,time_s,bus,id,dlc,brs,rtr,data\n", g_out_fp);
+            fputs("Time Stamp,ID,Extended,Dir,Bus,LEN,D1,D2,D3,D4,D5,D6,D7,D8\n",
+                  g_out_fp);
     } else {
         write_asc_header(g_out_fp);
     }
@@ -528,27 +528,36 @@ int main(int argc, char **argv)
             bus_count[bus]++;
 
             if (g_fmt == FMT_CSV) {
-                uint64_t sec; uint32_t frac;
-                split_time(dts, &sec, &frac);
+                /* SavvyCAN's native CSV v2 format uses microseconds, hex IDs,
+                 * a separate extended-ID flag, and an optional FD flags field. */
+                const uint8_t csv_dlc = rtr ? 0 : dlc;
+                const unsigned data_columns = csv_dlc > 8 ? csv_dlc : 8;
+                const int is_fd = !rtr && csv_dlc > 0 &&
+                                  (csv_dlc > 8 || brs != 0);
 
-                /* worst case line length is < 200 bytes */
-                char *o = out_room(240);
+                /* worst case line length is < 300 bytes */
+                char *o = out_room(320);
                 char *s = o;
 
-                s = put_u64(s, ts);                    *s++ = ',';
-                s = put_u64(s, sec);                   *s++ = '.';
-                s = put_u32_pad(s, frac, 6);           *s++ = ',';
-                s = put_u64(s, bus);                   *s++ = ',';
-                *s++ = '0'; *s++ = 'x';
-                s = put_hex(s, id, ext ? 8 : 3, HEX_L);*s++ = ',';
-                s = put_u64(s, dlc);                   *s++ = ',';
-                s = put_u64(s, brs ? 1u : 0u);         *s++ = ',';
-                s = put_u64(s, rtr);                   *s++ = ',';
-                for (uint8_t i = 0; i < dlc; i++) {
-                    *s++ = HEX_L[data[i] >> 4];
-                    *s++ = HEX_L[data[i] & 0xF];
+                s = put_u64(s, ts);                       *s++ = ',';
+                s = put_hex(s, id, 8, HEX_U);             *s++ = ',';
+                memcpy(s, ext ? "true," : "false,", ext ? 5 : 6);
+                s += ext ? 5 : 6;
+                memcpy(s, "Rx,", 3);                      s += 3;
+                s = put_u64(s, bus);                      *s++ = ',';
+                s = put_u64(s, csv_dlc);                  *s++ = ',';
+                for (unsigned i = 0; i < data_columns; i++) {
+                    uint8_t byte = i < csv_dlc ? data[i] : 0;
+                    *s++ = HEX_U[byte >> 4];
+                    *s++ = HEX_U[byte & 0xF];
+                    *s++ = ',';
                 }
-                *s++ = '\n';
+                if (is_fd) {
+                    memcpy(s, brs ? "FD+BRS,\n" : "FD,\n", brs ? 8 : 4);
+                    s += brs ? 8 : 4;
+                } else {
+                    *s++ = '\n';
+                }
 
                 out_commit((size_t)(s - o));
             } else {

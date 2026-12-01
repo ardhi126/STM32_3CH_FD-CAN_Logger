@@ -51,17 +51,18 @@ stderr and skipped.
 ## CSV output
 
 ```
-timestamp_us,time_s,bus,id,dlc,brs,rtr,data
-17,0.000000,1,0x1a5,64,1,0,7921b449c1c73217...
-142,0.000125,2,0x1a5,64,0,0,7921b449c1c73217...
+Time Stamp,ID,Extended,Dir,Bus,LEN,D1,D2,D3,D4,D5,D6,D7,D8
+1700000000000100,000001A5,false,Rx,1,8,79,21,B4,49,C1,C7,32,17,
+1700000000000225,000001A5,false,Rx,2,12,79,21,B4,49,C1,C7,32,17,92,03,04,05,FD+BRS,
 ```
 
-* `timestamp_us` – device timestamp in microseconds, relative to the start of
-  the logging session (button press), so the first frame is near 0
-* `time_s` – seconds relative to the first record (6 decimals)
-* `bus` – `bus_id`, `id` – lowercase hex with `0x` (extended IDs unmasked)
-* `brs` – FD bit-rate-switch flag (`1` when the frame was received with BRS)
-* `data` – lowercase hex, exactly `dlc` bytes
+CSV uses SavvyCAN's native version-2 format, which SavvyCAN can auto-detect and
+which preserves receive timestamps in microseconds, bus, standard/extended ID,
+payload length, and CAN FD/BRS flags. Data is uppercase hex in individual byte
+columns, padded to at least eight columns as required by the format. RTR frames
+are emitted as empty data frames because SavvyCAN's native CSV format has no
+RTR field; use ASC output when RTR frame type must be preserved. `-H` omits the
+required format header, so SavvyCAN will not auto-detect a headerless CSV.
 
 ## ASC output (CANoe / CANalyzer / SavvyCAN)
 
