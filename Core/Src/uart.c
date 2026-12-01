@@ -19,8 +19,12 @@ volatile uint8_t dma_busy = 0;
 
 void ChunkTransfer(void) 
 {
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
     if (tx_head == tx_tail) {
         dma_busy = 0; // Buffer is empty, hardware can go idle
+        __set_PRIMASK(primask);
         return;
     }
 
@@ -33,17 +37,21 @@ void ChunkTransfer(void)
     }
 
     /* Send the buffer to uart peripheral using DMA */
-    HAL_UART_Transmit_DMA(&hlpuart1, &tx_buffer[tx_tail], tx_sending);
+    if (HAL_UART_Transmit_DMA(&hlpuart1, &tx_buffer[tx_tail], tx_sending) != HAL_OK) {
+        dma_busy = 0;
+    }
+    __set_PRIMASK(primask);
 }
 
 static void UART_StartTransfer(void)
 {
+    uint32_t primask = __get_PRIMASK();
     __disable_irq();
     if (!dma_busy) {
         dma_busy = 1;
         ChunkTransfer();
     }
-    __enable_irq();
+    __set_PRIMASK(primask);
 }
 
 void UART_SendRaw(const void *data, uint16_t length)

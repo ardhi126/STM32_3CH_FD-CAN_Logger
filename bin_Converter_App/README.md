@@ -4,9 +4,9 @@ Fast command-line converter for .BIN captures written by the CAN Logger
 device. No GUI, no dependencies: one small native executable.
 
 ```
-canlog2csv LOG00000.BIN               # CSV to stdout
+canlog2csv LOG00000.BIN               # Vector ASC file (LOG00000.asc)
 canlog2csv LOG00000.BIN -o LOG00000.csv   # CSV file
-canlog2csv LOG00000.BIN -o LOG00000.asc   # Vector ASC (format picked from extension)
+canlog2csv LOG00000.BIN -o LOG00000.asc   # Vector ASC file
 canlog2csv LOG00000.BIN -f asc -o out.asc --fd --brs
 ```
 
@@ -35,8 +35,8 @@ stderr and skipped.
 
 | option        | meaning                                                        |
 |---------------|----------------------------------------------------------------|
-| `-o FILE`     | output file (default: stdout)                                 |
-| `-f csv\|asc` | output format; default: taken from the `-o` extension (`.asc` → ASC, everything else CSV) |
+| `-o FILE`     | output file (default: replace input `.BIN` with `.asc`; stdin/stdout uses stdout) |
+| `-f csv\|asc` | output format; default: ASC (`.csv` output extension selects CSV) |
 | `-b BUS`      | keep only records with this `bus_id` (1..3)                   |
 | `-H`          | CSV only: don't print the header line                         |
 | `-q`          | quiet: no summary on stderr                                   |

@@ -213,7 +213,7 @@ static inline void out_commit(size_t n)
 
 enum { FMT_CSV = 0, FMT_ASC = 1 };
 
-static int      g_fmt = FMT_CSV;
+static int      g_fmt = FMT_ASC;
 static int      g_quiet;
 static int      g_header = 1;
 static int      g_bus_filter = -1;   /* -1 = all buses */
@@ -247,9 +247,10 @@ static void usage(FILE *fp, const char *prog)
         "Vector ASC (readable by CANoe / CANalyzer, SavvyCAN, python-can).\n"
         "\n"
         "Options:\n"
-        "  -o FILE     write to FILE (default: stdout)\n"
-        "  -f FMT      output format: csv | asc  (default: from -o extension,\n"
-        "              .asc -> asc, otherwise csv)\n"
+        "  -o FILE     write to FILE (default: replace input .BIN with .ASC;\n"
+        "              stdin/stdout use stdout)\n"
+        "  -f FMT      output format: csv | asc  (default: asc; .csv output\n"
+        "              extension selects csv)\n"
         "  -b BUS      only records with this bus_id (1..3)\n"
         "  -H          CSV: do not print the header line\n"
         "  -q          quiet: no summary on stderr\n"
@@ -332,6 +333,7 @@ int main(int argc, char **argv)
 {
     const char *in_path = NULL;
     const char *out_path = NULL;
+    char *derived_out_path = NULL;
     const char *prog = argv[0];
     int fmt_set = 0;
 
@@ -385,8 +387,38 @@ int main(int argc, char **argv)
         usage(stderr, prog);
         return 2;
     }
-    if (!fmt_set && out_path != NULL && streq_ci_ext(out_path, ".asc"))
-        g_fmt = FMT_ASC;
+
+    if (out_path == NULL && strcmp(in_path, "-") != 0) {
+        size_t len = strlen(in_path);
+        size_t dot = len;
+        for (size_t i = len; i > 0; i--) {
+            char c = in_path[i - 1];
+            if (c == '/' || c == '\\') {
+                break;
+            }
+            if (c == '.') {
+                dot = i - 1;
+                break;
+            }
+        }
+
+        size_t base_len = dot < len ? dot : len;
+        derived_out_path = (char *)malloc(base_len + 5);
+        if (derived_out_path == NULL) {
+            fprintf(stderr, "%s: out of memory\n", prog);
+            return 1;
+        }
+        memcpy(derived_out_path, in_path, base_len);
+        memcpy(derived_out_path + base_len, ".asc", 5);
+        out_path = derived_out_path;
+    }
+
+    if (!fmt_set) {
+        if (out_path != NULL && streq_ci_ext(out_path, ".csv"))
+            g_fmt = FMT_CSV;
+        else
+            g_fmt = FMT_ASC;
+    }
 
     FILE *in_fp = strcmp(in_path, "-") == 0 ? stdin : fopen(in_path, "rb");
     if (in_fp == NULL) {
@@ -653,6 +685,7 @@ int main(int argc, char **argv)
         fclose(in_fp);
     if (g_out_fp != stdout)
         fclose(g_out_fp);
+    free(derived_out_path);
     free(in_buf);
     free(g_out);
     return rc;
