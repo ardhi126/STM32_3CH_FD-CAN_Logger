@@ -26,19 +26,26 @@
   *
   * Data flow while logging:
   *   FDCAN RX FIFO 0 (3 HW slots) --ISR drain--> software ping-pong buffer
-  *   (2 x 640 packed 80-byte records) --main loop--> multi-block writes
-  *   (CMD25) to a fresh 0:/LOGnnnnn.BIN on FAT32, one file per logging
-  *   session (next unused number, never overwritten/appended). After
+  *   (2 x 51,200-byte halves) --main loop--> multi-block writes (CMD25) to a
+  *   fresh 0:/LOGnnnnn.BIN on FAT32, one file per logging session (next
+  *   unused number, never overwritten/appended). After
   *   IDLE_FLUSH_MS (2 s) without a frame the partial buffer still in RAM is
   *   flushed and synced, so quiet sessions don't hold data in RAM only.
   *
+  * Capture file format v2:
+  *   - 16-byte header: "CANLOGV2", version 2, header length 16, reserved 0.
+  *   - Each record: timestamp_us (8), id (4), dlc, bus_id, brs, is_rtr,
+  *     then exactly `dlc` payload bytes for a data frame (no data bytes for
+  *     remote frames). All multibyte values are little-endian.
+  *   - Existing v1 captures (headerless, fixed 80-byte records) remain
+  *     readable by the companion converter.
+  *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
-  *   - Capacity 2 x 640 = 1280 records (102,400 B); a full half is 51,200 B
-  *     = 100 whole 512-byte sectors (one aligned CMD25 stream when no idle
-  *     flush wrote a prefix first).
-  *   - A per-half watermark tracks which records are already on the card,
-  *     so idle and full flushes never write a record twice and the file
-  *     stays one linear stream (flush order fixed by a PRIMASK snapshot).
+  *   - Capacity is 2 x 51,200 bytes. Records never cross half boundaries;
+  *     a half is handed to the consumer when the next record will not fit.
+  *   - A per-half byte watermark tracks prefixes already on the card, so
+  *     idle and full flushes never write any bytes twice and file order
+  *     remains linear (flush order fixed by a PRIMASK snapshot).
   *   - All three FDCAN IT0 lines run at NVIC priority (0, 0) with BASEPRI
   *     untouched, so the producer can never be preempted by itself:
   *     single-writer state, no critical sections needed.
@@ -47,39 +54,14 @@
   *     app_loop keeps up (that is the definition of not keeping up), so
   *     the flag never wraps into double-bookkeeping.
   *   - f_sync() every 4th full flush (SD_SYNC_EVERY) and after every idle
-  *     flush: with continuous traffic a power cut can lose up to ~200 KiB,
-  *     with a quiet bus at most the last 2 s.
+  *     flush: with continuous traffic up to ~200 KiB of compact data may be
+  *     unsynced; with a quiet bus at most the last 2 s.
   *
-  * Record layout (raw binary, little-endian, packed, 80 bytes):
-  *     offset  size  field
-  *     0       8     timestamp_us   receive time in microseconds: FDCAN
-  *                                     hardware RX timestamp (1 us at
-  *                                     1 Mbit/s) anchored to the SysTick ms
-  *                                     boundary, relative to the start of
-  *                                     this logging session (button press)
-  *     8       4     id             arbitration ID (standard / extended)
-  *     12      1     dlc            payload byte count (0..64)
-  *     13      1     bus_id         1, 2 or 3 (source FDCAN)
-  *     14      1     brs            FD bit-rate-switch flag (0/1)
-  *     15      64    data           CAN FD payload
-  *     79      1     is_rtr         remote frame flag
+  * Timestamps remain receive time in microseconds from the FDCAN hardware
+  * counter, relative to the start of the logging session.
   */
 
 #include <stdint.h>
-
-/**
- * @brief One logged CAN FD frame. 80 bytes, packed, no padding.
- */
-typedef struct __attribute__((packed))
-{
-    uint64_t timestamp_us;  /* 0-7   */
-    uint32_t id;            /* 8-11  */
-    uint8_t  dlc;           /* 12    */
-    uint8_t  bus_id;        /* 13    */
-    uint8_t  brs;           /* 14    */
-    uint8_t  data[64];      /* 15-78 */
-    uint8_t  is_rtr;        /* 79    */
-} CanLogRecord;             /* 80 bytes total */
 
 /**
  * @brief Logger modes; each maps to one LED indication (see file header).

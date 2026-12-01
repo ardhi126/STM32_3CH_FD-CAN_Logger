@@ -6,7 +6,10 @@
  *   - ASC  : Vector CANalyzer/CANoe ASCII log (also read by SavvyCAN,
  *            python-can, canmatrix, ...)
  *
- * Record layout (packed, little-endian, 80 bytes):
+ * Compact v2 uses a 16-byte CANLOGV2 header followed by records containing
+ * 16 bytes of metadata and only the payload bytes actually used.
+ *
+ * Legacy record layout (packed, little-endian, 80 bytes):
  *   offset  size  field
  *   0       8     timestamp_us   FDCAN hardware RX timestamp (1 us at
  *                                  1 Mbit/s) anchored to the SysTick ms
@@ -47,6 +50,12 @@
 #define BRS_OFF    14u
 #define DATA_OFF   15u
 #define RTR_OFF    79u
+#define V2_HEADER_SIZE 16u
+#define V2_RECORD_HEADER_SIZE 16u
+
+static const unsigned char V2_MAGIC[8] = {
+    'C', 'A', 'N', 'L', 'O', 'G', 'V', '2'
+};
 
 #define IN_BUF     (4u * 1024u * 1024u)
 #define OUT_BUF    (4u * 1024u * 1024u)
@@ -242,7 +251,7 @@ static void usage(FILE *fp, const char *prog)
     fprintf(fp,
         "Usage: %s [options] <file.bin>\n"
         "\n"
-        "Convert a CAN Logger .BIN capture (80-byte packed records) to CSV or\n"
+        "Convert a CAN Logger .BIN capture (legacy or compact v2) to CSV or\n"
         "Vector ASC (readable by CANoe / CANalyzer, SavvyCAN, python-can).\n"
         "\n"
         "Options:\n"
@@ -451,6 +460,39 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    size_t have = fread(in_buf, 1, V2_HEADER_SIZE, in_fp);
+    int compact_format = 0;
+    if (ferror(in_fp)) {
+        fprintf(stderr, "%s: read error: %s\n", prog, strerror(errno));
+        if (in_fp != stdin)
+            fclose(in_fp);
+        if (g_out_fp != stdout)
+            fclose(g_out_fp);
+        free(derived_out_path);
+        free(in_buf);
+        free(g_out);
+        return 1;
+    }
+    if ((have == V2_HEADER_SIZE) &&
+        (memcmp(in_buf, V2_MAGIC, sizeof(V2_MAGIC)) == 0)) {
+        if ((in_buf[8] != 2u) || (in_buf[9] != 0u) ||
+            (in_buf[10] != V2_HEADER_SIZE) || (in_buf[11] != 0u) ||
+            (in_buf[12] != 0u) || (in_buf[13] != 0u) ||
+            (in_buf[14] != 0u) || (in_buf[15] != 0u)) {
+            fprintf(stderr, "%s: unsupported or invalid CANLOG v2 header\n", prog);
+            if (in_fp != stdin)
+                fclose(in_fp);
+            if (g_out_fp != stdout)
+                fclose(g_out_fp);
+            free(derived_out_path);
+            free(in_buf);
+            free(g_out);
+            return 1;
+        }
+        compact_format = 1;
+        have = 0;
+    }
+
     if (g_fmt == FMT_CSV) {
         if (g_header)
             fputs("Time Stamp,ID,Extended,Dir,Bus,LEN,D1,D2,D3,D4,D5,D6,D7,D8\n",
@@ -468,28 +510,57 @@ int main(int argc, char **argv)
     uint64_t bus_count[256];
     memset(bus_count, 0, sizeof(bus_count));
 
-    size_t have = 0;   /* leftover bytes carried between chunks */
+    uint64_t input_offset = compact_format ? V2_HEADER_SIZE : 0U;
+    int input_invalid = 0;
 
     for (;;) {
         size_t got = fread(in_buf + have, 1, IN_BUF - have, in_fp);
         size_t avail = have + got;
+        size_t consumed = 0;
 
-        if (got == 0) {
-            if (avail > 0)
-                fprintf(stderr,
-                    "%s: warning: %zu trailing byte(s) ignored "
-                    "(file size is not a multiple of %u)\n",
-                    prog, avail, REC_SIZE);
-            break;
-        }
-        if (avail < REC_SIZE)
-            continue;
+        while (consumed < avail) {
+            unsigned char normalized[REC_SIZE];
+            const unsigned char *p;
+            size_t record_size;
 
-        size_t nrec = avail / REC_SIZE;
-        const unsigned char *p   = (const unsigned char *)in_buf;
-        const unsigned char *end = p + nrec * REC_SIZE;
+            if (compact_format) {
+                const unsigned char *src = (const unsigned char *)in_buf + consumed;
+                uint8_t dlc;
+                uint8_t rtr;
+                size_t payload_size;
 
-        while (p < end) {
+                if ((avail - consumed) < V2_RECORD_HEADER_SIZE)
+                    break;
+
+                dlc = src[12];
+                rtr = src[15];
+                if (dlc > MAX_DLC) {
+                    fprintf(stderr,
+                            "%s: invalid DLC %u at input byte %llu\n",
+                            prog, (unsigned)dlc,
+                            (unsigned long long)(input_offset + consumed));
+                    input_invalid = 1;
+                    break;
+                }
+                payload_size = (rtr != 0U) ? 0U : dlc;
+                record_size = V2_RECORD_HEADER_SIZE + payload_size;
+                if ((avail - consumed) < record_size)
+                    break;
+
+                memset(normalized, 0, sizeof(normalized));
+                memcpy(normalized, src, 15U);
+                if (payload_size != 0U)
+                    memcpy(normalized + DATA_OFF,
+                           src + V2_RECORD_HEADER_SIZE, payload_size);
+                normalized[RTR_OFF] = rtr;
+                p = normalized;
+            } else {
+                if ((avail - consumed) < REC_SIZE)
+                    break;
+                record_size = REC_SIZE;
+                p = (const unsigned char *)in_buf + consumed;
+            }
+
             uint64_t ts = 0;
             for (int i = 7; i >= 0; i--)
                 ts = (ts << 8) | p[TS_OFF + i];
@@ -505,10 +576,9 @@ int main(int argc, char **argv)
             uint8_t rtr  = p[RTR_OFF];
             const unsigned char *data = p + DATA_OFF;
 
-            p += REC_SIZE;
-
             if (g_bus_filter >= 0 && bus != (uint8_t)g_bus_filter) {
                 n_skipped++;
+                consumed += record_size;
                 continue;
             }
             if (dlc > MAX_DLC)
@@ -651,13 +721,31 @@ int main(int argc, char **argv)
 
             if (g_failed)
                 break;
+
+            consumed += record_size;
         }
 
-        have = avail - nrec * REC_SIZE;
+        input_offset += consumed;
+        have = avail - consumed;
         if (have > 0)
-            memmove(in_buf, in_buf + nrec * REC_SIZE, have);
-        if (g_failed)
+            memmove(in_buf, in_buf + consumed, have);
+        if (g_failed || input_invalid)
             break;
+        if (got == 0) {
+            if (have > 0) {
+                if (compact_format)
+                    fprintf(stderr,
+                            "%s: warning: %zu trailing byte(s) ignored "
+                            "(incomplete compact record)\n",
+                            prog, have);
+                else
+                    fprintf(stderr,
+                            "%s: warning: %zu trailing byte(s) ignored "
+                            "(file size is not a multiple of %u)\n",
+                            prog, have, REC_SIZE);
+            }
+            break;
+        }
     }
 
     out_flush();
@@ -668,6 +756,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: write error: %s\n", prog, strerror(errno));
         rc = 1;
     }
+    if (input_invalid)
+        rc = 1;
     if (ferror(in_fp)) {
         fprintf(stderr, "%s: read error: %s\n", prog, strerror(errno));
         rc = 1;

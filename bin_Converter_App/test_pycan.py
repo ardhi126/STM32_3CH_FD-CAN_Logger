@@ -7,19 +7,38 @@ import can
 from can.io.asc import ASCReader
 
 REC = 80
+V2_HEADER = b"CANLOGV2" + struct.pack("<HHI", 2, 16, 0)
 
 
 def read_bin(path):
     out = []
     with open(path, "rb") as f:
         raw = f.read()
-    n = len(raw) // REC
     ts0 = None
-    for i in range(n):
-        ts, rid, dlc, bus = struct.unpack_from("<QIBB", raw, i * REC)
-        brs = raw[i * REC + 14]
-        data = raw[i * REC + 15:i * REC + 15 + dlc]
-        rtr = raw[i * REC + 79]
+    if raw.startswith(b"CANLOGV2"):
+        assert raw[:16] == V2_HEADER, "invalid compact capture header"
+        pos = 16
+        records = []
+        while pos < len(raw):
+            assert len(raw) - pos >= 16, f"short compact record header at {pos}"
+            ts, rid, dlc, bus, brs, rtr = struct.unpack_from("<QIBBBB", raw, pos)
+            payload_len = 0 if rtr else dlc
+            assert dlc <= 64, f"invalid DLC {dlc} at {pos}"
+            assert len(raw) - pos >= 16 + payload_len, f"short payload at {pos}"
+            data = raw[pos + 16:pos + 16 + payload_len]
+            records.append((ts, rid, dlc, bus, brs, data, rtr))
+            pos += 16 + payload_len
+    else:
+        assert len(raw) % REC == 0, "legacy file has a trailing partial record"
+        records = []
+        for pos in range(0, len(raw), REC):
+            ts, rid, dlc, bus = struct.unpack_from("<QIBB", raw, pos)
+            brs = raw[pos + 14]
+            data = raw[pos + 15:pos + 15 + dlc]
+            rtr = raw[pos + 79]
+            records.append((ts, rid, dlc, bus, brs, data, rtr))
+
+    for ts, rid, dlc, bus, brs, data, rtr in records:
         if ts0 is None:
             ts0 = ts
         out.append(

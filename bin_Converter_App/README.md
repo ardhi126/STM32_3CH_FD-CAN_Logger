@@ -12,24 +12,31 @@ canlog2csv LOG00000.BIN -f asc -o out.asc --fd --brs
 
 The logger writes one numbered file per logging session (`LOG00000.BIN`,
 `LOG00001.BIN`, ... selected by button press), so convert whichever file(s)
-you want.
+you want. The converter detects both the compact format and older headerless
+captures.
 
 ## Input format
 
-Packed little-endian record, 80 bytes (from the logger's `CanLogRecord`):
+New captures start with a 16-byte header followed by variable-length,
+little-endian records. Header bytes 0–7 are `CANLOGV2`; bytes 8–9 contain
+version `2`, bytes 10–11 contain header size `16`, and bytes 12–15 are
+reserved and zero.
 
-| offset | size | field         | notes                                  |
-|-------:|-----:|---------------|----------------------------------------|
-| 0      | 8    | timestamp_us  | receive time in us (FDCAN hardware capture, session-relative) |
-| 8      | 4    | id            | arbitration ID (standard/extended)     |
-| 12     | 1    | dlc           | payload byte count 0..64               |
-| 13     | 1    | bus_id        | 1, 2 or 3 (FDCAN instance)             |
-| 14     | 1    | brs           | FD bit-rate-switch flag (0/1)          |
-| 15     | 64   | data          | CAN FD payload (`dlc` bytes are used)  |
-| 79     | 1    | is_rtr        | remote frame flag                      |
+Each record has a 16-byte header followed by payload data when applicable:
 
-A trailing partial record (file size not a multiple of 80) is reported on
-stderr and skipped.
+| record offset | size | field         | notes                                  |
+|--------------:|-----:|---------------|----------------------------------------|
+| 0             | 8    | timestamp_us  | FDCAN receive timestamp, session-relative |
+| 8             | 4    | id            | arbitration ID (standard/extended)     |
+| 12            | 1    | dlc           | payload byte count, 0..64              |
+| 13            | 1    | bus_id        | 1, 2 or 3 (FDCAN instance)             |
+| 14            | 1    | brs           | FD bit-rate-switch flag (0/1)          |
+| 15            | 1    | is_rtr        | remote frame flag                      |
+| 16            | dlc  | data          | data frames only; remote frames omit it |
+
+An 8-byte classic CAN data frame uses 24 bytes instead of the legacy 80-byte
+record. Older headerless captures are parsed as fixed 80-byte records. A
+truncated final compact record is reported and skipped.
 
 ## Options
 
@@ -145,6 +152,10 @@ perl gen_test.pl 200000 test.bin      # synthetic capture (IDs, DLCs, buses, RTR
 perl validate.pl test.bin out.csv     # byte-for-byte CSV check against the .BIN
 perl validate_asc.pl test.bin out.asc # ASC check (SavvyCAN + python-can rules)
 python test_pycan.py test.bin out.asc # python-can round trip (needs python-can)
+
+perl gen_test.pl 200000 compact.bin --compact # generate the compact format
+canlog2csv compact.bin -o compact.csv
+perl validate.pl compact.bin compact.csv
 ```
 
 ## Notes / limitations

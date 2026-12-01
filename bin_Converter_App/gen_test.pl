@@ -1,14 +1,17 @@
 #!/usr/bin/perl
-# Test helper: generate a synthetic CAN Logger .BIN with the 80-byte record layout.
-# usage: perl gen_test.pl <num_records> <out.bin>
+# Test helper: generate synthetic legacy or compact CAN Logger .BIN captures.
+# usage: perl gen_test.pl <num_records> <out.bin> [--compact]
 use strict;
 use warnings;
 
-my ($n, $out) = @ARGV;
-die "usage: $0 <records> <out.bin>\n" unless defined $out;
+my ($n, $out, $format) = @ARGV;
+die "usage: $0 <records> <out.bin> [--compact]\n" unless defined $out;
 $n //= 1000;
+my $compact = defined($format) && $format eq '--compact';
+die "unknown format: $format\n" if defined($format) && !$compact;
 
 open my $fh, '>:raw', $out or die "open $out: $!";
+print {$fh} "CANLOGV2", pack('v v V', 2, 16, 0) if $compact;
 my $t = 1_700_000_000_000_000;      # pseudo-us
 my $seed = 0x1234;
 for my $i (0 .. $n - 1) {
@@ -30,7 +33,15 @@ for my $i (0 .. $n - 1) {
         $data .= chr(($seed >> 16) & 0xFF);
     }
 
-    print {$fh} pack('Q<VC C C', $t, $id, $dlc, $bus, $brs), $data, pack('C', $rtr);
+    if ($compact) {
+        my $payload = $rtr ? '' : substr($data, 0, $dlc);
+        print {$fh} pack('Q<V C C C C', $t, $id, $dlc, $bus, $brs, $rtr),
+                    $payload;
+    } else {
+        print {$fh} pack('Q<V C C C', $t, $id, $dlc, $bus, $brs),
+                    $data, pack('C', $rtr);
+    }
 }
 close $fh or die "close: $!";
-printf "%d records -> %s (%d bytes)\n", $n, $out, -s $out;
+printf "%d %s records -> %s (%d bytes)\n",
+       $n, $compact ? 'compact' : 'legacy', $out, -s $out;

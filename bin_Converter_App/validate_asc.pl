@@ -36,15 +36,38 @@ print "header ok:\n  $l1\n  $l2\n  $l3\n  $l4\n";
 my $msg_re = qr/^\d+\.\d+\s+(\d+\s+(\w+\s+(Tx|Rx)|ErrorFrame)|CANFD)/;
 
 my ($n, $ts0) = (0, undef);
-while (1) {
-    my $got = read($bf, my $rec, 80);
-    last if !defined $got || $got == 0;
-    die "short record ($got bytes) at #$n\n" if $got != 80;
+read($bf, my $header, 16);
+my $compact = defined($header) && length($header) == 16 &&
+              substr($header, 0, 8) eq 'CANLOGV2';
+if ($compact) {
+    my ($version, $header_len, $reserved) = unpack('v v V', substr($header, 8));
+    die "invalid compact header\n"
+        unless $version == 2 && $header_len == 16 && $reserved == 0;
+} else {
+    seek($bf, 0, 0) or die "seek $bin: $!";
+}
 
-    my ($ts, $id, $dlc, $bus) = unpack('Q<VCC', $rec);
-    my $rbrs = unpack('C', substr($rec, 14, 1));
-    my $data = substr($rec, 15, 64);
-    my $rtr  = unpack('C', substr($rec, 79, 1));
+while (1) {
+    my ($ts, $id, $dlc, $bus, $rbrs, $data, $rtr);
+    if ($compact) {
+        my $got = read($bf, my $rec, 16);
+        last if !defined($got) || $got == 0;
+        die "short compact record header ($got bytes) at #$n\n" if $got != 16;
+        ($ts, $id, $dlc, $bus, $rbrs, $rtr) = unpack('Q<VCCCC', $rec);
+        die "invalid DLC $dlc at #$n\n" if $dlc > 64;
+        my $payload_len = $rtr ? 0 : $dlc;
+        my $payload_got = read($bf, $data, $payload_len);
+        die "short compact payload at #$n\n"
+            if !defined($payload_got) || $payload_got != $payload_len;
+    } else {
+        my $got = read($bf, my $rec, 80);
+        last if !defined($got) || $got == 0;
+        die "short record ($got bytes) at #$n\n" if $got != 80;
+        ($ts, $id, $dlc, $bus) = unpack('Q<VCC', $rec);
+        $rbrs = unpack('C', substr($rec, 14, 1));
+        $data = substr($rec, 15, 64);
+        $rtr  = unpack('C', substr($rec, 79, 1));
+    }
     $dlc = 64 if $dlc > 64;
     $ts0 //= $ts;
 
