@@ -608,10 +608,20 @@ static void app_enter_error(void)
 {
     if (s_file_open)
     {
-        (void)f_close(&s_fil);
+        const FRESULT fr = f_close(&s_fil);
+        if (fr != FR_OK)
+        {
+            app_sd_report("close", fr, 0U, 0U);
+        }
         s_file_open = false;
     }
-    (void)f_mount(NULL, LOG_DRIVE, 0);
+    {
+        const FRESULT fr = f_mount(NULL, LOG_DRIVE, 0);
+        if (fr != FR_OK)
+        {
+            app_sd_report("unmount", fr, 0U, 0U);
+        }
+    }
     s_log_open = false;
     app_set_mode(APP_MODE_ERROR);
     s_reopen_at = HAL_GetTick() + RECONNECT_MS;
@@ -915,6 +925,7 @@ static void app_stop_log(void)
 {
     uint32_t h;
     bool ok = true;
+    FRESULT fr;
 
     s_log_open = false;                 /* ISR discards from here; pp frozen */
 
@@ -948,10 +959,20 @@ static void app_stop_log(void)
 
     if (s_file_open)
     {
-        (void)f_close(&s_fil);          /* final f_sync */
+        fr = f_close(&s_fil);           /* includes final f_sync */
+        if (fr != FR_OK)
+        {
+            app_sd_report("close", fr, 0U, 0U);
+            ok = false;
+        }
         s_file_open = false;
     }
-    (void)f_mount(NULL, LOG_DRIVE, 0);  /* unmount: card safe to remove */
+    fr = f_mount(NULL, LOG_DRIVE, 0);
+    if (fr != FR_OK)
+    {
+        app_sd_report("unmount", fr, 0U, 0U);
+        ok = false;
+    }
 
     s_pp_half = 0U;
     s_half_full[0] = false;
@@ -963,7 +984,7 @@ static void app_stop_log(void)
 
     if (ok)
     {
-        UART_Printf("[APP] log stopped: %lu B on %s\r\n",
+        UART_Printf("[APP] log stopped: %lu B on %s; SD safe to remove\r\n",
                     (unsigned long)s_byte_total, s_log_name);
         app_set_mode(APP_MODE_STANDBY);
     }
