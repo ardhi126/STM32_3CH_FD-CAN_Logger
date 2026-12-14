@@ -38,6 +38,7 @@
 2. Make the smallest change in an application module or a preserved user-code region.
 3. Build the affected preset, then build both `Debug` and `Release` when changing shared code, CMake, linker settings, or generated configuration.
 4. Report hardware-only validation separately from compile-time validation; do not claim a peripheral works without hardware evidence.
+5. After implementation and validation pass, commit changes directly to the currently checked-out branch by default. Do not switch branches or open a pull request unless requested.
 
 ## Useful files
 

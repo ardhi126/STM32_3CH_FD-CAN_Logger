@@ -6,10 +6,8 @@
   * @brief   Button-controlled 3-channel CAN logger with a 4-state LED.
   *
   * Modes (LED on PA5):
-  *   standby  FDCAN1..3 running (bus monitoring / listen-only) with the RX
-  *            ISR active, but frames are discarded (dummy consumer, the
-  *            node keeps receiving without acknowledging); SD not
-  *            initialized, volume not mounted                 -> LED off
+  *   standby  configured FDCAN channels have their RX ISR active, but frames
+  *            are discarded (dummy consumer); SD is not mounted -> LED off
   *   idle     SD brought up + volume mounted + a fresh numbered LOGnnnnn.BIN
   *            open, ready, no frame seen for 2 s          -> LED blinks 1 Hz
   *   running  same as idle while frames are arriving        -> LED blinks 8 Hz
@@ -23,6 +21,8 @@
   * polls the pin, firing once when the button has been held continuously
   * for 1 s. Early release aborts the press; an accepted press is locked out
   * for 300 ms and must be fully released before it can fire again.
+  * CAN configuration is managed over TinyUSB CDC and persisted as plain text
+  * in 0:/CANCFG.TXT; the file is re-read when a button press starts logging.
   *
   * Data flow while logging:
   *   FDCAN RX FIFO 0 (3 HW slots) --ISR drain--> software ping-pong buffer
@@ -75,8 +75,8 @@ typedef enum
 } App_Mode;
 
 /**
- * @brief Arm the FDCAN receivers (bus monitoring + standby dummy-consumer
- *        mode) and enter APP_MODE_STANDBY. Does not touch SPI/SD/FatFs.
+ * @brief Initialize TinyUSB CDC and arm configured FDCAN receivers in
+ *        standby dummy-consumer mode. Does not touch SPI/SD/FatFs.
  *        Safe to call once after CubeMX peripheral init.
  */
 void app_init(void);
@@ -92,8 +92,9 @@ void app_tick_hook(void);
 
 /**
  * @brief Forever loop body (called from main's USER CODE WHILE).
- *        Handles button debounce and mode toggles, flushing full ping-pong
- *        halves to SD, error auto-retry, mode detection (idle vs running),
+ *        Services the TinyUSB CDC command protocol, button debounce and mode
+ *        toggles, flushing full ping-pong halves to SD, error auto-retry,
+ *        mode detection (idle vs running),
  *        LED patterns and the 2 s UART status report. Never blocks except
  *        for the flush itself.
  */

@@ -3,11 +3,9 @@
   * @brief   Button-controlled 3-channel CAN logger with a 4-state LED.
   *
   * Modes (LED on PA5) and what each one brings up:
-  *   standby  FDCAN1..3 started, RX FIFO 0 ISR armed and draining, but
-  *            records are discarded (dummy consumer). The FDCANs run in bus
-  *            monitoring (listen-only) mode, so the logger never
-  *            acknowledges and never drives the bus. SD untouched, volume
-  *            not mounted.                                         -> LED off
+  *   standby  enabled FDCAN channels have RX FIFO 0 ISR armed and draining,
+  *            but records are discarded (dummy consumer). Listen-only is
+  *            the safe default; SD is not mounted.                  -> LED off
   *   idle     SD brought up + volume mounted + a fresh numbered LOGnnnnn.BIN
   *            open, ready for data, but no frame seen for 2 s.      -> LED 1 Hz
   *   running  same as idle while frames are arriving.               -> LED 8 Hz
@@ -78,9 +76,13 @@
 #include "sd_card.h"
 #include "spi_dma.h"
 #include "uart.h"
+#include "can_settings.h"
+#include "usb_cdc.h"
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
+#include <string.h>
 
 /* ------------------------------------------------------------------ */
 /* Configuration                                                       */
@@ -89,6 +91,9 @@
 #define LOG_DRIVE       "0:"
 #define LOG_DRV         0U
 #define LOG_DIR         "0:/"
+#define CONFIG_PATH     "0:/CANCFG.TXT"
+#define CONFIG_TEXT_SIZE 1024U
+#define USB_LINE_SIZE   128U
 /* One file per logging session, named LOG + 5 digits + .BIN. Long file names
    are disabled (_USE_LFN 0, 8.3 only), so the base name is kept to exactly
    8 characters: LOG00000.BIN .. LOG99999.BIN. */
@@ -113,16 +118,10 @@
 #define LED_IDLE_MS           500U    /* toggle period -> 1 Hz blink */
 #define LED_RUNNING_MS        125U    /* toggle period -> 8 Hz blink */
 
-/* FDCAN operation mode: 1 = bus monitoring (listen-only). The logger then
-   never sends an ACK, an error frame or any dominant bit, so it cannot
-   disturb the bus - the correct choice on a real vehicle bus. Set to 0 only
-   for a bench setup where this logger is the sole ACK source. */
-#define APP_CAN_MONITORING    1U
-
 /* FDCAN kernel clock (fdcan_ker_ck). From the .ioc: RCC.FDCANCLockSelection
    = PLL and RCC.FDCANFreq_Value = 80 MHz. One timestamp tick is one nominal
    bit time, so this clock plus the nominal timing gives the tick in ns. */
-#define APP_FDCAN_KER_HZ      80000000U
+#define APP_FDCAN_KER_HZ      CAN_SETTINGS_FDCAN_KERNEL_CLOCK_HZ
 
 _Static_assert((PP_HALF_BYTES % 512U) == 0U,
                "half capacity must be a whole number of SD sectors");
@@ -156,8 +155,9 @@ extern FDCAN_HandleTypeDef hfdcan3;
 /* State                                                               */
 /* ------------------------------------------------------------------ */
 
-/* --- FDCAN (fixed at compile time) --- */
+/* --- FDCAN --- */
 static FDCAN_HandleTypeDef *const s_can[CAN_BUS_COUNT] = { &hfdcan1, &hfdcan2, &hfdcan3 };
+static Can_Settings s_settings;
 static uint32_t s_ts_tick_ns[CAN_BUS_COUNT];   /* ns per FDCAN timestamp tick */
 /* Free-running microsecond timebase. app_tick_hook() (SysTick) adds every
    counter delta to s_ts_base_us[]; s_ts_anchor_cnt[] is the counter value
@@ -221,6 +221,10 @@ static uint32_t s_reopen_at;
 static uint32_t s_next_report;
 static uint32_t s_led_next;
 static uint32_t s_last_err_log;
+static char s_config_text[CONFIG_TEXT_SIZE];
+static char s_usb_line[USB_LINE_SIZE];
+static uint16_t s_usb_line_length;
+static bool s_usb_line_overflow;
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -331,63 +335,42 @@ static const char *app_fr_text(FRESULT fr)
     }
 }
 
-/* ------------------------------------------------------------------ */
-/* FDCAN start (bit timing/filter/notifications are CubeMX-owned; the    */
-/* operation mode and the timestamp counter are set here)               */
-/* ------------------------------------------------------------------ */
-
-static bool app_can_start(uint32_t bus)
+/* CAN changes only happen while the logger is in standby. Pause the tick
+   hook during peripheral reinitialization, then seed its counter-based
+   timeline from each newly configured nominal bitrate. */
+static bool app_settings_apply(const Can_Settings *settings)
 {
-    FDCAN_HandleTypeDef *h = s_can[bus];
+    uint32_t i;
+    bool was_ready = s_tick_ready;
 
-    /* Listen-only. CubeMX initialises every FDCAN in normal mode, so re-run
-       HAL_FDCAN_Init with Mode overridden: this re-applies the (unchanged)
-       bit timing and sets CCCR.MON, after which the node only receives. It
-       never ACKs, never sends error frames and cannot go bus-off itself.
-       State is READY here (the CubeMX init already ran), so MspInit/NVIC and
-       the clock are not touched again. */
-    h->Init.Mode = (APP_CAN_MONITORING != 0U) ? FDCAN_MODE_BUS_MONITORING
-                                              : FDCAN_MODE_NORMAL;
-    if (HAL_FDCAN_Init(h) != HAL_OK)
+    s_tick_ready = false;
+    if (!can_settings_apply(settings))
     {
+        for (i = 0U; i < CAN_BUS_COUNT; i++)
+        {
+            const uint16_t cnt =
+                (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+            s_ts_tick_ns[i] = app_ts_tick_ns(s_can[i]);
+            s_ts_base_us[i] = 0U;
+            s_ts_prev_cnt[i] = cnt;
+            s_ts_rem_ns[i] = 0U;
+            s_ts_anchor_cnt[i] = cnt;
+        }
+        s_tick_ready = was_ready;
         return false;
     }
 
-    /* Free-running 16-bit timestamp captured at start-of-frame; kept in its
-       raw ticks and converted to microseconds in the ISR. */
-    if (HAL_FDCAN_ConfigTimestampCounter(h, FDCAN_TIMESTAMP_PRESC_1) != HAL_OK)
+    s_settings = *settings;
+    for (i = 0U; i < CAN_BUS_COUNT; i++)
     {
-        return false;
+        const uint16_t cnt = (uint16_t)HAL_FDCAN_GetTimestampCounter(s_can[i]);
+        s_ts_tick_ns[i] = app_ts_tick_ns(s_can[i]);
+        s_ts_base_us[i] = 0U;
+        s_ts_prev_cnt[i] = cnt;
+        s_ts_rem_ns[i] = 0U;
+        s_ts_anchor_cnt[i] = cnt;
     }
-    if (HAL_FDCAN_EnableTimestampCounter(h, FDCAN_TIMESTAMP_INTERNAL) != HAL_OK)
-    {
-        return false;
-    }
-    s_ts_tick_ns[bus] = app_ts_tick_ns(h);
-
-    /* Rx FIFO 0 = 3 slots of 64 bytes on the G4: drain the FIFO in the ISR
-       into the software ping-pong instead of relying on the tiny HW FIFO.
-       Filter policy as HW-validated: accept non-matching std/ext into
-       FIFO0 and accept remote frames too (logged via the is_rtr flag). */
-    if (HAL_FDCAN_ConfigGlobalFilter(h,
-                                     FDCAN_ACCEPT_IN_RX_FIFO0,
-                                     FDCAN_ACCEPT_IN_RX_FIFO0,
-                                     FDCAN_FILTER_REMOTE,
-                                     FDCAN_FILTER_REMOTE) != HAL_OK)
-    {
-        return false;
-    }
-    if (HAL_FDCAN_Start(h) != HAL_OK)
-    {
-        return false;
-    }
-    if (HAL_FDCAN_ActivateNotification(h,
-            FDCAN_IT_RX_FIFO0_NEW_MESSAGE | FDCAN_IT_RX_FIFO0_MESSAGE_LOST,
-            0U) != HAL_OK)
-    {
-        return false;
-    }
-    /* NVIC (FDCANx_IT0, prio 0,0) is enabled by HAL_FDCAN_MspInit (CubeMX). */
+    s_tick_ready = was_ready;
     return true;
 }
 
@@ -836,6 +819,372 @@ static FRESULT app_next_log_no(uint32_t *next)
     return FR_OK;
 }
 
+static bool app_parse_u32(const char *text, uint32_t *value)
+{
+    uint32_t parsed = 0U;
+    const char *p = text;
+
+    if ((*p == '\0') || (value == NULL))
+    {
+        return false;
+    }
+    while (*p != '\0')
+    {
+        uint32_t digit;
+        if ((*p < '0') || (*p > '9'))
+        {
+            return false;
+        }
+        digit = (uint32_t)(*p - '0');
+        if (parsed > ((UINT32_MAX - digit) / 10U))
+        {
+            return false;
+        }
+        parsed = (parsed * 10U) + digit;
+        p++;
+    }
+    *value = parsed;
+    return true;
+}
+
+static bool app_parse_bool(const char *text, bool *value)
+{
+    uint32_t parsed;
+    if (!app_parse_u32(text, &parsed) || (parsed > 1U))
+    {
+        return false;
+    }
+    *value = (parsed != 0U);
+    return true;
+}
+
+static bool app_config_set_value(Can_Settings *settings, const char *key,
+                                 const char *value)
+{
+    uint32_t bus_index;
+    char expected[32];
+    char field[24];
+
+    if (strcmp(key, "version") == 0)
+    {
+        uint32_t version;
+        return app_parse_u32(value, &version) && (version == 1U);
+    }
+
+    for (bus_index = 0U; bus_index < CAN_BUS_COUNT; bus_index++)
+    {
+        const char *fields[] = {
+            "enabled", "mode", "nominal_bitrate", "data_bitrate", "brs",
+            "listen_only", "auto_retransmission", "accept_standard",
+            "accept_extended", "accept_remote"
+        };
+        uint32_t field_index;
+
+        for (field_index = 0U;
+             field_index < (sizeof(fields) / sizeof(fields[0]));
+             field_index++)
+        {
+            (void)snprintf(expected, sizeof(expected), "can%lu.%s",
+                           (unsigned long)(bus_index + 1U), fields[field_index]);
+            if (strcmp(key, expected) == 0)
+            {
+                (void)snprintf(field, sizeof(field), "%s", fields[field_index]);
+                break;
+            }
+        }
+        if (field_index < (sizeof(fields) / sizeof(fields[0])))
+        {
+            Can_BusSettings *bus = &settings->bus[bus_index];
+            uint32_t number;
+            bool boolean;
+
+            if (strcmp(field, "mode") == 0)
+            {
+                if (strcmp(value, "classic") == 0)
+                {
+                    bus->mode = CAN_SETTINGS_CLASSIC;
+                    return true;
+                }
+                if (strcmp(value, "fd") == 0)
+                {
+                    bus->mode = CAN_SETTINGS_FD;
+                    return true;
+                }
+                return false;
+            }
+            if (strcmp(field, "nominal_bitrate") == 0 ||
+                strcmp(field, "data_bitrate") == 0)
+            {
+                if (!app_parse_u32(value, &number))
+                {
+                    return false;
+                }
+                if (strcmp(field, "nominal_bitrate") == 0)
+                {
+                    bus->nominal_bitrate = number;
+                }
+                else
+                {
+                    bus->data_bitrate = number;
+                }
+                return true;
+            }
+            if (!app_parse_bool(value, &boolean))
+            {
+                return false;
+            }
+            if (strcmp(field, "enabled") == 0)
+            {
+                bus->enabled = boolean;
+            }
+            else if (strcmp(field, "brs") == 0)
+            {
+                bus->bitrate_switch = boolean;
+            }
+            else if (strcmp(field, "listen_only") == 0)
+            {
+                bus->listen_only = boolean;
+            }
+            else if (strcmp(field, "auto_retransmission") == 0)
+            {
+                bus->auto_retransmission = boolean;
+            }
+            else if (strcmp(field, "accept_standard") == 0)
+            {
+                bus->accept_standard = boolean;
+            }
+            else if (strcmp(field, "accept_extended") == 0)
+            {
+                bus->accept_extended = boolean;
+            }
+            else if (strcmp(field, "accept_remote") == 0)
+            {
+                bus->accept_remote = boolean;
+            }
+            else
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool app_config_parse(Can_Settings *settings, char *text)
+{
+    uint32_t seen = 0U;
+    char *line = text;
+
+    while (*line != '\0')
+    {
+        char *end = strchr(line, '\n');
+        char *equal;
+        uint32_t bit_index;
+
+        if (end != NULL)
+        {
+            *end = '\0';
+        }
+        {
+            const size_t line_length = strlen(line);
+            if ((line_length > 0U) && (line[line_length - 1U] == '\r'))
+            {
+                line[line_length - 1U] = '\0';
+            }
+        }
+        if (*line == '\0' || *line == '#')
+        {
+            line = (end == NULL) ? (line + strlen(line)) : (end + 1);
+            if (end == NULL)
+            {
+                break;
+            }
+            continue;
+        }
+        if ((strlen(line) >= 127U) || ((equal = strchr(line, '=')) == NULL))
+        {
+            return false;
+        }
+        *equal++ = '\0';
+
+        if (strcmp(line, "version") == 0)
+        {
+            bit_index = 0U;
+        }
+        else
+        {
+            uint32_t bus;
+            bool found = false;
+            char expected[32];
+            static const char *const fields[] = {
+                "enabled", "mode", "nominal_bitrate", "data_bitrate", "brs",
+                "listen_only", "auto_retransmission", "accept_standard",
+                "accept_extended", "accept_remote"
+            };
+            for (bus = 0U; (bus < CAN_BUS_COUNT) && !found; bus++)
+            {
+                uint32_t field;
+                for (field = 0U; field < 10U; field++)
+                {
+                    (void)snprintf(expected, sizeof(expected), "can%lu.%s",
+                                   (unsigned long)(bus + 1U), fields[field]);
+                    if (strcmp(line, expected) == 0)
+                    {
+                        bit_index = 1U + (bus * 10U) + field;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found)
+            {
+                return false;
+            }
+        }
+        if ((seen & (1UL << bit_index)) != 0U ||
+            !app_config_set_value(settings, line, equal))
+        {
+            return false;
+        }
+        seen |= (1UL << bit_index);
+        if (end == NULL)
+        {
+            break;
+        }
+        line = end + 1;
+    }
+    return (seen == 0x7FFFFFFFUL) && can_settings_validate(settings);
+}
+
+static FRESULT app_config_read(Can_Settings *settings)
+{
+    FIL file;
+    FRESULT fr;
+    UINT bytes_read = 0U;
+    FSIZE_t file_size;
+
+    fr = f_open(&file, CONFIG_PATH, FA_READ);
+    if (fr != FR_OK)
+    {
+        return fr;
+    }
+    file_size = f_size(&file);
+    if (file_size >= sizeof(s_config_text))
+    {
+        (void)f_close(&file);
+        return FR_INVALID_PARAMETER;
+    }
+    fr = f_read(&file, s_config_text, (UINT)file_size, &bytes_read);
+    if ((fr == FR_OK) && (bytes_read == (UINT)file_size))
+    {
+        s_config_text[bytes_read] = '\0';
+        if (!app_config_parse(settings, s_config_text))
+        {
+            fr = FR_INVALID_PARAMETER;
+        }
+    }
+    else if (fr == FR_OK)
+    {
+        fr = FR_DISK_ERR;
+    }
+    {
+        const FRESULT close_fr = f_close(&file);
+        if ((fr == FR_OK) && (close_fr != FR_OK))
+        {
+            fr = close_fr;
+        }
+    }
+    return fr;
+}
+
+static FRESULT app_config_write(const Can_Settings *settings)
+{
+    FIL file;
+    FRESULT fr;
+    UINT bytes_written = 0U;
+    int length;
+    uint32_t i;
+
+    length = snprintf(s_config_text, sizeof(s_config_text), "version=1\n");
+    if ((length < 0) || ((size_t)length >= sizeof(s_config_text)))
+    {
+        return FR_INVALID_PARAMETER;
+    }
+    for (i = 0U; i < CAN_BUS_COUNT; i++)
+    {
+        const Can_BusSettings *bus = &settings->bus[i];
+        const int remaining = (int)(sizeof(s_config_text) - (size_t)length);
+        const int added = snprintf(
+            &s_config_text[length], (size_t)remaining,
+            "can%lu.enabled=%u\n"
+            "can%lu.mode=%s\n"
+            "can%lu.nominal_bitrate=%lu\n"
+            "can%lu.data_bitrate=%lu\n"
+            "can%lu.brs=%u\n"
+            "can%lu.listen_only=%u\n"
+            "can%lu.auto_retransmission=%u\n"
+            "can%lu.accept_standard=%u\n"
+            "can%lu.accept_extended=%u\n"
+            "can%lu.accept_remote=%u\n",
+            (unsigned long)(i + 1U), bus->enabled ? 1U : 0U,
+            (unsigned long)(i + 1U),
+            (bus->mode == CAN_SETTINGS_CLASSIC) ? "classic" : "fd",
+            (unsigned long)(i + 1U), (unsigned long)bus->nominal_bitrate,
+            (unsigned long)(i + 1U), (unsigned long)bus->data_bitrate,
+            (unsigned long)(i + 1U), bus->bitrate_switch ? 1U : 0U,
+            (unsigned long)(i + 1U), bus->listen_only ? 1U : 0U,
+            (unsigned long)(i + 1U), bus->auto_retransmission ? 1U : 0U,
+            (unsigned long)(i + 1U), bus->accept_standard ? 1U : 0U,
+            (unsigned long)(i + 1U), bus->accept_extended ? 1U : 0U,
+            (unsigned long)(i + 1U), bus->accept_remote ? 1U : 0U);
+        if ((added < 0) || (added >= remaining))
+        {
+            return FR_INVALID_PARAMETER;
+        }
+        length += added;
+    }
+
+    fr = f_open(&file, CONFIG_PATH, FA_WRITE | FA_CREATE_ALWAYS);
+    if (fr != FR_OK)
+    {
+        return fr;
+    }
+    fr = f_write(&file, s_config_text, (UINT)length, &bytes_written);
+    if ((fr == FR_OK) && (bytes_written != (UINT)length))
+    {
+        fr = FR_DISK_ERR;
+    }
+    if (fr == FR_OK)
+    {
+        fr = f_sync(&file);
+    }
+    {
+        const FRESULT close_fr = f_close(&file);
+        if ((fr == FR_OK) && (close_fr != FR_OK))
+        {
+            fr = close_fr;
+        }
+    }
+    return fr;
+}
+
+static FRESULT app_config_mount(void)
+{
+    FRESULT fr = f_mount(NULL, LOG_DRIVE, 0);
+    if (fr != FR_OK)
+    {
+        return fr;
+    }
+    disk.is_initialized[LOG_DRV] = 0U;
+    return f_mount(&s_fs, LOG_DRIVE, 1);
+}
+
+static FRESULT app_config_unmount(void)
+{
+    return f_mount(NULL, LOG_DRIVE, 0);
+}
+
 /* Fresh mount + new numbered file. Every button start opens its own
    LOGnnnnn.BIN (FA_CREATE_NEW): nothing is overwritten and nothing is
    appended, so each logging session is one self-contained file. */
@@ -843,21 +1192,45 @@ static bool app_sd_start(void)
 {
     FRESULT fr;
     uint32_t no;
+    Can_Settings loaded_settings;
 
     if (s_file_open)
     {
         (void)f_close(&s_fil);
         s_file_open = false;
     }
-    (void)f_mount(NULL, LOG_DRIVE, 0);              /* start from a clean state */
-
-    disk.is_initialized[LOG_DRV] = 0U;              /* force a full SD bring-up */
-    fr = f_mount(&s_fs, LOG_DRIVE, 1);
+    fr = app_config_mount();
     if (fr != FR_OK)
     {
         app_sd_report("mount", fr, 0U, 0U);
         app_enter_error();
         return false;
+    }
+
+    can_settings_defaults(&loaded_settings);
+    fr = app_config_read(&loaded_settings);
+    if (fr != FR_OK && fr != FR_NO_FILE)
+    {
+        app_sd_report("config read", fr, 0U, 0U);
+        app_enter_error();
+        return false;
+    }
+    if (!app_settings_apply(&loaded_settings))
+    {
+        UART_Printf("[APP] CAN config apply failed; logging not started\r\n");
+        app_enter_error();
+        return false;
+    }
+    if (fr == FR_NO_FILE)
+    {
+        fr = app_config_write(&loaded_settings);
+        if (fr != FR_OK)
+        {
+            app_sd_report("config create", fr, 0U, 0U);
+            app_enter_error();
+            return false;
+        }
+        UART_Printf("[APP] no CANCFG.TXT; saved lowest-rate defaults\r\n");
     }
 
     fr = app_next_log_no(&no);
@@ -1025,6 +1398,311 @@ static void app_on_button(void)
     }
 }
 
+static void app_usb_reply(const char *text)
+{
+    const uint16_t length = (uint16_t)strlen(text);
+    if (!usb_cdc_write(text, length))
+    {
+        UART_Printf("[USB] response queue full\r\n");
+    }
+}
+
+static uint32_t app_parse_bus_name(const char *name)
+{
+    if (strcmp(name, "CAN1") == 0)
+    {
+        return 0U;
+    }
+    if (strcmp(name, "CAN2") == 0)
+    {
+        return 1U;
+    }
+    if (strcmp(name, "CAN3") == 0)
+    {
+        return 2U;
+    }
+    return CAN_BUS_COUNT;
+}
+
+static uint32_t app_split_tokens(char *line, char **tokens, uint32_t capacity)
+{
+    uint32_t count = 0U;
+    char *p = line;
+
+    while (*p != '\0')
+    {
+        while ((*p == ' ') || (*p == '\t'))
+        {
+            p++;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        if (count >= capacity)
+        {
+            return capacity + 1U;
+        }
+        tokens[count++] = p;
+        while ((*p != '\0') && (*p != ' ') && (*p != '\t'))
+        {
+            p++;
+        }
+        if (*p != '\0')
+        {
+            *p++ = '\0';
+        }
+    }
+    return count;
+}
+
+static void app_usb_get_settings(void)
+{
+    uint32_t i;
+    char response[256];
+
+    (void)usb_cdc_write("OK BEGIN\r\n", 10U);
+    for (i = 0U; i < CAN_BUS_COUNT; i++)
+    {
+        const Can_BusSettings *bus = &s_settings.bus[i];
+        const int length = snprintf(
+            response, sizeof(response),
+            "CAN%lu enabled=%u mode=%s nominal_bitrate=%lu "
+            "data_bitrate=%lu brs=%u listen_only=%u auto_retransmission=%u "
+            "accept_standard=%u accept_extended=%u accept_remote=%u\r\n",
+            (unsigned long)(i + 1U), bus->enabled ? 1U : 0U,
+            (bus->mode == CAN_SETTINGS_CLASSIC) ? "classic" : "fd",
+            (unsigned long)bus->nominal_bitrate,
+            (unsigned long)bus->data_bitrate,
+            bus->bitrate_switch ? 1U : 0U,
+            bus->listen_only ? 1U : 0U,
+            bus->auto_retransmission ? 1U : 0U,
+            bus->accept_standard ? 1U : 0U,
+            bus->accept_extended ? 1U : 0U,
+            bus->accept_remote ? 1U : 0U);
+        if ((length <= 0) || ((size_t)length >= sizeof(response)) ||
+            !usb_cdc_write(response, (uint16_t)length))
+        {
+            UART_Printf("[USB] settings response queue full\r\n");
+            return;
+        }
+    }
+    app_usb_reply("OK END\r\n");
+}
+
+static bool app_usb_set(const char *bus_name, const char *field,
+                        const char *value)
+{
+    Can_Settings candidate = s_settings;
+    char key[40];
+    const uint32_t bus = app_parse_bus_name(bus_name);
+
+    if (bus >= CAN_BUS_COUNT)
+    {
+        app_usb_reply("ERR INVALID_BUS\r\n");
+        return false;
+    }
+    if (s_mode != APP_MODE_STANDBY)
+    {
+        app_usb_reply("ERR BUSY\r\n");
+        return false;
+    }
+    (void)snprintf(key, sizeof(key), "can%lu.%s",
+                   (unsigned long)(bus + 1U), field);
+    if (!app_config_set_value(&candidate, key, value))
+    {
+        app_usb_reply("ERR INVALID_VALUE\r\n");
+        return false;
+    }
+    if ((strcmp(field, "mode") == 0) && (strcmp(value, "classic") == 0))
+    {
+        candidate.bus[bus].bitrate_switch = false;
+    }
+    if (!can_settings_validate(&candidate))
+    {
+        app_usb_reply("ERR INVALID_VALUE\r\n");
+        return false;
+    }
+    if (!app_settings_apply(&candidate))
+    {
+        app_usb_reply("ERR CAN_APPLY_FAILED\r\n");
+        return false;
+    }
+    app_usb_reply("OK SET\r\n");
+    return true;
+}
+
+static void app_usb_save_settings(void)
+{
+    FRESULT fr;
+    FRESULT unmount_fr;
+
+    if (s_mode != APP_MODE_STANDBY)
+    {
+        app_usb_reply("ERR BUSY\r\n");
+        return;
+    }
+    fr = app_config_mount();
+    if (fr == FR_OK)
+    {
+        fr = app_config_write(&s_settings);
+        unmount_fr = app_config_unmount();
+        if ((fr == FR_OK) && (unmount_fr != FR_OK))
+        {
+            fr = unmount_fr;
+        }
+    }
+    if (fr == FR_OK)
+    {
+        app_usb_reply("OK SAVED\r\n");
+    }
+    else
+    {
+        UART_Printf("[APP] settings save failed: %s\r\n", app_fr_text(fr));
+        app_usb_reply("ERR SD\r\n");
+    }
+}
+
+static void app_usb_load_settings(void)
+{
+    Can_Settings loaded;
+    FRESULT fr;
+    FRESULT unmount_fr;
+
+    if (s_mode != APP_MODE_STANDBY)
+    {
+        app_usb_reply("ERR BUSY\r\n");
+        return;
+    }
+    fr = app_config_mount();
+    if (fr == FR_OK)
+    {
+        can_settings_defaults(&loaded);
+        fr = app_config_read(&loaded);
+        unmount_fr = app_config_unmount();
+        if ((fr == FR_OK) && (unmount_fr != FR_OK))
+        {
+            fr = unmount_fr;
+        }
+    }
+    if (fr == FR_OK)
+    {
+        if (app_settings_apply(&loaded))
+        {
+            app_usb_reply("OK LOADED\r\n");
+        }
+        else
+        {
+            app_usb_reply("ERR CAN_APPLY_FAILED\r\n");
+        }
+    }
+    else
+    {
+        UART_Printf("[APP] settings load failed: %s\r\n", app_fr_text(fr));
+        app_usb_reply((fr == FR_NO_FILE) ? "ERR NO_CONFIG\r\n" : "ERR SD_OR_CONFIG\r\n");
+    }
+}
+
+static void app_usb_process_line(char *line)
+{
+    char *tokens[4];
+    const uint32_t count = app_split_tokens(line, tokens, 4U);
+
+    if (count == 0U)
+    {
+        return;
+    }
+    if (count > 4U)
+    {
+        app_usb_reply("ERR TOO_MANY_FIELDS\r\n");
+        return;
+    }
+    if ((count == 1U) && (strcmp(tokens[0], "HELP") == 0))
+    {
+        app_usb_reply(
+            "OK COMMANDS: HELP | GET | SET CAN1..CAN3 key value | "
+            "SAVE | LOAD | DEFAULTS\r\n");
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "GET") == 0))
+    {
+        app_usb_get_settings();
+    }
+    else if ((count == 4U) && (strcmp(tokens[0], "SET") == 0))
+    {
+        (void)app_usb_set(tokens[1], tokens[2], tokens[3]);
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "SAVE") == 0))
+    {
+        app_usb_save_settings();
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "LOAD") == 0))
+    {
+        app_usb_load_settings();
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "DEFAULTS") == 0))
+    {
+        Can_Settings defaults;
+        if (s_mode != APP_MODE_STANDBY)
+        {
+            app_usb_reply("ERR BUSY\r\n");
+            return;
+        }
+        can_settings_defaults(&defaults);
+        if (app_settings_apply(&defaults))
+        {
+            app_usb_reply("OK DEFAULTS (use SAVE to persist)\r\n");
+        }
+        else
+        {
+            app_usb_reply("ERR CAN_APPLY_FAILED\r\n");
+        }
+    }
+    else
+    {
+        app_usb_reply("ERR UNKNOWN_COMMAND\r\n");
+    }
+}
+
+static void app_usb_service(void)
+{
+    int32_t value;
+
+    usb_cdc_task();
+    while ((value = usb_cdc_read_char()) >= 0)
+    {
+        const char ch = (char)value;
+        if (ch == '\r')
+        {
+            continue;
+        }
+        if (ch == '\n')
+        {
+            if (s_usb_line_overflow)
+            {
+                app_usb_reply("ERR LINE_TOO_LONG\r\n");
+            }
+            else
+            {
+                s_usb_line[s_usb_line_length] = '\0';
+                app_usb_process_line(s_usb_line);
+            }
+            s_usb_line_length = 0U;
+            s_usb_line_overflow = false;
+        }
+        else if (!s_usb_line_overflow)
+        {
+            if (s_usb_line_length < (USB_LINE_SIZE - 1U))
+            {
+                s_usb_line[s_usb_line_length++] = ch;
+            }
+            else
+            {
+                s_usb_line_overflow = true;
+            }
+        }
+    }
+}
+
 /* Debounced long press: the EXTI ISR only latches s_button_evt as a wake
    hint; the decision is made here by polling the pin, so a press is never
    lost to a bounce dip sampled right after the edge or while the loop is
@@ -1144,7 +1822,11 @@ static void app_report(uint32_t now)
 
         /* o = error-active (ok), w = warning, p = error-passive, O = bus-off,
            ? = status read failed. A wrong bit rate/wiring climbs w -> p -> O. */
-        if (HAL_FDCAN_GetProtocolStatus(s_can[i], &st) != HAL_OK)
+        if (!s_settings.bus[i].enabled)
+        {
+            state = '-';
+        }
+        else if (HAL_FDCAN_GetProtocolStatus(s_can[i], &st) != HAL_OK)
         {
             state = '?';
         }
@@ -1192,24 +1874,29 @@ void app_init(void)
     /* Boot state: standby. No SPI/SD/FatFs bring-up here - the button does
        that. The SD CS line is parked high so the card is deselected. */
     SpiDma_Init();
+    if (!usb_cdc_init())
+    {
+        UART_Printf("[USB] TinyUSB initialization failed\r\n");
+        Error_Handler();
+    }
     s_mode = APP_MODE_STANDBY;
     HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);           /* LED off */
     s_next_report = now + REPORT_PERIOD_MS;
     s_led_next = 0U;
 
+    can_settings_defaults(&s_settings);
+    if (!app_settings_apply(&s_settings))
+    {
+        UART_Printf("[APP] CAN settings initialization failed\r\n");
+        Error_Handler();
+    }
     for (i = 0U; i < CAN_BUS_COUNT; i++)
     {
-        if (app_can_start(i))
-        {
-            UART_Printf("[APP] FDCAN%lu started (%s, RX dummy)\r\n",
-                        (unsigned long)(i + 1U),
-                        (APP_CAN_MONITORING != 0U) ? "monitoring" : "normal");
-        }
-        else
-        {
-            UART_Printf("[APP] FDCAN%lu start FAILED\r\n",
-                        (unsigned long)(i + 1U));
-        }
+        UART_Printf("[APP] FDCAN%lu %s (%s, %lu bit/s, RX dummy)\r\n",
+                    (unsigned long)(i + 1U),
+                    s_settings.bus[i].enabled ? "started" : "disabled",
+                    s_settings.bus[i].listen_only ? "listen-only" : "normal",
+                    (unsigned long)s_settings.bus[i].nominal_bitrate);
     }
 
     /* Seed every timebase at its current counter value, then let the SysTick
@@ -1225,14 +1912,15 @@ void app_init(void)
     }
     s_tick_ready = true;
 
-    UART_Printf("[APP] standby: FDCAN1..3 receiving (%s, discarded), SD off "
-                "- press the button to start logging\r\n",
-                (APP_CAN_MONITORING != 0U) ? "listen-only" : "normal");
+    UART_Printf("[APP] standby: default CAN rate 125000 bit/s; SD off - "
+                "USB CDC accepts HELP/GET/SET/SAVE/LOAD\r\n");
 }
 
 void app_loop(void)
 {
     const uint32_t now = HAL_GetTick();
+
+    app_usb_service();
 
     /* 1. Flush completed halves; also flush the partial remainder still
           buffered in RAM once the bus has been quiet for IDLE_FLUSH_MS, so a

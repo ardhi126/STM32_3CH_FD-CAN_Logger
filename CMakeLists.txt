@@ -50,6 +50,14 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/spi_dma.c
     Core/Src/sd_card.c
     app/app.c
+    app/can_settings.c
+    app/usb_cdc.c
+    Middlewares/Third_Party/TinyUsb/tusb.c
+    Middlewares/Third_Party/TinyUsb/common/tusb_fifo.c
+    Middlewares/Third_Party/TinyUsb/device/usbd.c
+    Middlewares/Third_Party/TinyUsb/class/cdc/cdc_device.c
+    Middlewares/Third_Party/TinyUsb/portable/st/stm32_fsdev/fsdev_common.c
+    Middlewares/Third_Party/TinyUsb/portable/st/stm32_fsdev/dcd_stm32_fsdev.c
 
 )
 
@@ -57,6 +65,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     # Add user defined include paths
     app
+    Middlewares/Third_Party/TinyUsb
 
 )
 
