@@ -8,6 +8,44 @@ are case-sensitive. The maximum command length is 127 bytes.
 The current development USB IDs are VID `0xCAFE`, PID `0x4010`; replace these
 with IDs assigned to the product before production distribution.
 
+## Live status packet
+
+When CDC is configured, the firmware sends one 42-byte binary status frame
+every 500 ms. Status frames and ASCII command responses share the CDC byte
+stream; the PC application must recognize the binary frame header rather than
+assuming every received byte is text. Status is skipped if USB is not
+configured or the TX queue cannot accept the complete frame. Sequence-number
+gaps indicate skipped or lost samples.
+
+All multibyte fields are unsigned little-endian integers. Offsets are from the
+start of the frame:
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 2 | Magic bytes `0x43 0x53` (`CS`) |
+| 2 | 1 | Protocol version, currently `1` |
+| 3 | 1 | Total frame length, `42` |
+| 4 | 2 | Sequence number; wraps at 65535 |
+| 6 | 1 | Logger mode: `0` standby, `1` idle, `2` running, `3` error |
+| 7 | 4 | Total frames appended to the current log session |
+| 11 | 4 | Total log bytes written in the current session |
+| 15 | 2 | RAM-buffer loss counter, saturates at 65535 |
+| 17 | 2 | Hardware RX FIFO loss counter, saturates at 65535 |
+| 19 | 2 | SD write-error counter, saturates at 65535 |
+| 21 | 4 | CAN1 total frames received since boot |
+| 25 | 2 | CAN1 receive rate, frames/second |
+| 27 | 1 | CAN1 state |
+| 28 | 4 | CAN2 total frames received since boot |
+| 32 | 2 | CAN2 receive rate, frames/second |
+| 34 | 1 | CAN2 state |
+| 35 | 4 | CAN3 total frames received since boot |
+| 39 | 2 | CAN3 receive rate, frames/second |
+| 41 | 1 | CAN3 state |
+
+Channel state values are `0` disabled, `1` error-active, `2` warning,
+`3` error-passive, `4` bus-off, and `5` protocol-status read error. Receive
+rates are measured over the preceding 500 ms and saturate at 65535.
+
 ## Commands
 
 | Command | Result |

@@ -107,7 +107,7 @@
 #define LOG_HEADER_SIZE 16U
 #define LOG_RECORD_HEADER_SIZE 16U
 
-#define REPORT_PERIOD_MS      2000U
+#define REPORT_PERIOD_MS       500U
 #define RECONNECT_MS          2000U
 #define ERR_LOG_GAP_MS        2000U
 #define TRAFFIC_TIMEOUT_MS    2000U   /* leave RUNNING after this long without a frame */
@@ -216,7 +216,6 @@ static uint32_t s_bus_fr_prev[CAN_BUS_COUNT];
 static uint32_t s_byte_total;
 static uint32_t s_write_errors;
 static uint32_t s_flush_count;
-static bool     s_traffic_hint_sent;
 static uint32_t s_reopen_at;
 static uint32_t s_next_report;
 static uint32_t s_led_next;
@@ -1266,7 +1265,6 @@ static bool app_sd_start(void)
     s_fifo_prev    = 0U;
     s_byte_total   = 0U;
     s_flush_count  = 0U;
-    s_traffic_hint_sent = false;
     s_traffic_at   = 0U;
     {
         uint32_t i;
@@ -1790,76 +1788,59 @@ static void app_led_update(uint32_t now)
 
 static void app_report(uint32_t now)
 {
-    uint32_t sum = 0U;
+    Usb_CdcStatus status;
     uint32_t i;
 
     s_next_report = now + REPORT_PERIOD_MS;
-
-    if (s_mode == APP_MODE_STANDBY)
-    {
-        UART_Printf("[APP] standby");
-    }
-    else
-    {
-        UART_Printf("[APP] %s | %lu fr %lu B | loss %lu | fifo %lu | err %lu",
-                    app_mode_name(s_mode), (unsigned long)s_frame_total,
-                    (unsigned long)s_byte_total,
-                    (unsigned long)(s_loss_ram + s_loss_fifo),
-                    (unsigned long)s_loss_fifo,
-                    (unsigned long)s_write_errors);
-    }
+    status.mode = (uint8_t)s_mode;
+    status.frame_total = s_frame_total;
+    status.byte_total = s_byte_total;
+    status.loss_ram = (s_loss_ram > UINT16_MAX) ? UINT16_MAX : (uint16_t)s_loss_ram;
+    status.loss_fifo = (s_loss_fifo > UINT16_MAX) ? UINT16_MAX : (uint16_t)s_loss_fifo;
+    status.write_errors = (s_write_errors > UINT16_MAX)
+                              ? UINT16_MAX : (uint16_t)s_write_errors;
 
     for (i = 0U; i < CAN_BUS_COUNT; i++)
     {
         const uint32_t now_fr = s_bus_fr[i];
-        const uint32_t rate =
-            ((now_fr - s_bus_fr_prev[i]) * 1000U) / REPORT_PERIOD_MS;
+        const uint32_t frame_delta = now_fr - s_bus_fr_prev[i];
+        const uint64_t rate =
+            ((uint64_t)frame_delta * 1000U) / REPORT_PERIOD_MS;
         FDCAN_ProtocolStatusTypeDef st;
-        char state = 'o';
 
         s_bus_fr_prev[i] = now_fr;
-        sum += rate;
+        status.bus_frames[i] = now_fr;
+        status.bus_rate[i] = (rate > UINT16_MAX) ? UINT16_MAX : (uint16_t)rate;
 
-        /* o = error-active (ok), w = warning, p = error-passive, O = bus-off,
-           ? = status read failed. A wrong bit rate/wiring climbs w -> p -> O. */
         if (!s_settings.bus[i].enabled)
         {
-            state = '-';
+            status.bus_state[i] = USB_CDC_STATUS_BUS_DISABLED;
         }
         else if (HAL_FDCAN_GetProtocolStatus(s_can[i], &st) != HAL_OK)
         {
-            state = '?';
+            status.bus_state[i] = USB_CDC_STATUS_BUS_READ_ERROR;
+        }
+        else if (st.BusOff != 0U)
+        {
+            status.bus_state[i] = USB_CDC_STATUS_BUS_OFF;
+        }
+        else if (st.ErrorPassive != 0U)
+        {
+            status.bus_state[i] = USB_CDC_STATUS_BUS_ERROR_PASSIVE;
+        }
+        else if (st.Warning != 0U)
+        {
+            status.bus_state[i] = USB_CDC_STATUS_BUS_WARNING;
         }
         else
         {
-            if (st.BusOff != 0U)
-            {
-                state = 'O';
-            }
-            else if (st.ErrorPassive != 0U)
-            {
-                state = 'p';
-            }
-            else if (st.Warning != 0U)
-            {
-                state = 'w';
-            }
+            status.bus_state[i] = USB_CDC_STATUS_BUS_ACTIVE;
         }
-
-        UART_Printf(" | b%lu %lu fr | %lu fr/s %c",
-                    (unsigned long)(i + 1U), (unsigned long)now_fr,
-                    (unsigned long)rate, state);
     }
-    UART_Printf(" | sum %lu fr/s\r\n", (unsigned long)sum);
+    /* Status is snapshot telemetry: if USB is disconnected or backlogged,
+       skip it instead of accumulating stale samples. */
+    (void)usb_cdc_send_status(&status);
 
-    if (!s_traffic_hint_sent && s_file_open && (s_frame_total == 0U))
-    {
-        s_traffic_hint_sent = true;
-        UART_Printf("[APP] no frames appended yet: see bus states above "
-                    "(o=ok, w=warning/error-active, p=error-passive, "
-                    "O=bus-off, ?=status read failed); a wrong bit rate "
-                    "shows up as w/p/O\r\n");
-    }
 }
 
 /* ------------------------------------------------------------------ */

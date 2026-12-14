@@ -13,6 +13,21 @@ _Static_assert((USB_CDC_TX_QUEUE_SIZE & (USB_CDC_TX_QUEUE_SIZE - 1U)) == 0U,
 static uint8_t s_tx_queue[USB_CDC_TX_QUEUE_SIZE];
 static uint16_t s_tx_head;
 static uint16_t s_tx_tail;
+static uint16_t s_status_sequence;
+
+static void usb_cdc_store_u16_le(uint8_t *destination, uint16_t value)
+{
+    destination[0] = (uint8_t)value;
+    destination[1] = (uint8_t)(value >> 8);
+}
+
+static void usb_cdc_store_u32_le(uint8_t *destination, uint32_t value)
+{
+    destination[0] = (uint8_t)value;
+    destination[1] = (uint8_t)(value >> 8);
+    destination[2] = (uint8_t)(value >> 16);
+    destination[3] = (uint8_t)(value >> 24);
+}
 
 static const tusb_desc_device_t s_device_descriptor = {
     .bLength = sizeof(tusb_desc_device_t),
@@ -50,6 +65,7 @@ bool usb_cdc_init(void)
 {
     s_tx_head = 0U;
     s_tx_tail = 0U;
+    s_status_sequence = 0U;
     HAL_NVIC_SetPriority(USB_HP_IRQn, 5U, 0U);
     HAL_NVIC_SetPriority(USB_LP_IRQn, 5U, 0U);
     return tusb_init();
@@ -82,13 +98,14 @@ int32_t usb_cdc_read_char(void)
     return tud_cdc_n_read_char(0U);
 }
 
-bool usb_cdc_write(const char *data, uint16_t length)
+bool usb_cdc_write(const void *data, uint16_t length)
 {
     uint16_t i;
+    const uint8_t *bytes = (const uint8_t *)data;
     const uint16_t used =
         (uint16_t)((s_tx_head - s_tx_tail) & (USB_CDC_TX_QUEUE_SIZE - 1U));
 
-    if ((data == NULL) || (length == 0U) ||
+    if ((bytes == NULL) || (length == 0U) ||
         (length > (USB_CDC_TX_QUEUE_SIZE - 1U - used)))
     {
         return false;
@@ -96,10 +113,53 @@ bool usb_cdc_write(const char *data, uint16_t length)
 
     for (i = 0U; i < length; i++)
     {
-        s_tx_queue[s_tx_head] = (uint8_t)data[i];
+        s_tx_queue[s_tx_head] = bytes[i];
         s_tx_head = (uint16_t)((s_tx_head + 1U) & (USB_CDC_TX_QUEUE_SIZE - 1U));
     }
     return true;
+}
+
+bool usb_cdc_send_status(const Usb_CdcStatus *status)
+{
+    uint8_t frame[USB_CDC_STATUS_FRAME_SIZE];
+    uint16_t offset = 0U;
+    uint32_t i;
+
+    if ((status == NULL) || !tud_cdc_n_ready(0U))
+    {
+        return false;
+    }
+
+    frame[offset++] = 0x43U;
+    frame[offset++] = 0x53U;
+    frame[offset++] = 1U;
+    frame[offset++] = USB_CDC_STATUS_FRAME_SIZE;
+    usb_cdc_store_u16_le(&frame[offset], s_status_sequence++);
+    offset += 2U;
+    frame[offset++] = status->mode;
+    usb_cdc_store_u32_le(&frame[offset], status->frame_total);
+    offset += 4U;
+    usb_cdc_store_u32_le(&frame[offset], status->byte_total);
+    offset += 4U;
+    usb_cdc_store_u16_le(&frame[offset], status->loss_ram);
+    offset += 2U;
+    usb_cdc_store_u16_le(&frame[offset], status->loss_fifo);
+    offset += 2U;
+    usb_cdc_store_u16_le(&frame[offset], status->write_errors);
+    offset += 2U;
+
+    for (i = 0U; i < USB_CDC_STATUS_CHANNEL_COUNT; i++)
+    {
+        usb_cdc_store_u32_le(&frame[offset], status->bus_frames[i]);
+        offset += 4U;
+        usb_cdc_store_u16_le(&frame[offset], status->bus_rate[i]);
+        offset += 2U;
+        frame[offset++] = (uint8_t)status->bus_state[i];
+    }
+
+    _Static_assert(sizeof(frame) == USB_CDC_STATUS_FRAME_SIZE,
+                   "status frame must match its wire length");
+    return (offset == sizeof(frame)) && usb_cdc_write(frame, sizeof(frame));
 }
 
 uint8_t const *tud_descriptor_device_cb(void)
