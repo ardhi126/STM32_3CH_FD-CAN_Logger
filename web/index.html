@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101820">
+  <title>CAN Logger Console</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="page-shell">
+    <header class="topbar">
+      <a class="brand" href="#" aria-label="CAN Logger Console home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M5 8h7l4 8 4-8h7M5 24h7l4-8 4 8h7M8 5v22m16-22v22"/></svg>
+        </span>
+        <span>
+          <strong>CAN Logger</strong>
+          <small>DEVICE CONSOLE</small>
+        </span>
+      </a>
+      <div class="connection-area">
+        <span id="connection-indicator" class="connection-indicator" aria-hidden="true"></span>
+        <span id="connection-label" class="connection-label">Disconnected</span>
+        <button id="connect-button" class="button button-primary">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 3v5m6-5v5M5 8h10v3a5 5 0 0 1-10 0V8Zm5 8v3m-3 0h6"/></svg>
+          Connect device
+        </button>
+        <button id="disconnect-button" class="button button-quiet" hidden>Disconnect</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="intro">
+        <div>
+          <p class="eyebrow">STM32G474 · THREE CHANNEL CAPTURE</p>
+          <h1>Logger console</h1>
+          <p class="intro-copy">Monitor bus health, configure CAN channels and control capture sessions over USB.</p>
+        </div>
+        <div class="usb-note">
+          <span class="usb-note-icon">i</span>
+          <span>Use Chrome or Edge on <b>localhost</b> or HTTPS.<br>USB CDC baud setting is ignored by the device.</span>
+        </div>
+      </section>
+
+      <section class="section-block">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">LIVE TELEMETRY</p>
+            <h2>CAN channels</h2>
+          </div>
+          <div class="live-badge"><span></span><span id="telemetry-label">Waiting for device</span></div>
+        </div>
+        <div class="channel-grid">
+          <article class="panel channel-card" data-channel="1">
+            <div class="channel-top">
+              <div><span class="channel-index">01</span><h3>CAN 1</h3></div>
+              <span class="state-chip state-unknown" id="bus-state-1">NO DATA</span>
+            </div>
+            <div class="rate-value"><span id="bus-rate-1">—</span><small>frames / sec</small></div>
+            <div class="meter-track"><span id="bus-meter-1"></span></div>
+            <div class="channel-foot"><span>Frames since boot</span><strong id="bus-frames-1">—</strong></div>
+          </article>
+          <article class="panel channel-card" data-channel="2">
+            <div class="channel-top">
+              <div><span class="channel-index">02</span><h3>CAN 2</h3></div>
+              <span class="state-chip state-unknown" id="bus-state-2">NO DATA</span>
+            </div>
+            <div class="rate-value"><span id="bus-rate-2">—</span><small>frames / sec</small></div>
+            <div class="meter-track"><span id="bus-meter-2"></span></div>
+            <div class="channel-foot"><span>Frames since boot</span><strong id="bus-frames-2">—</strong></div>
+          </article>
+          <article class="panel channel-card" data-channel="3">
+            <div class="channel-top">
+              <div><span class="channel-index">03</span><h3>CAN 3</h3></div>
+              <span class="state-chip state-unknown" id="bus-state-3">NO DATA</span>
+            </div>
+            <div class="rate-value"><span id="bus-rate-3">—</span><small>frames / sec</small></div>
+            <div class="meter-track"><span id="bus-meter-3"></span></div>
+            <div class="channel-foot"><span>Frames since boot</span><strong id="bus-frames-3">—</strong></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="dashboard-grid">
+        <article class="panel capture-panel">
+          <div class="section-heading compact-heading">
+            <div><p class="eyebrow">CAPTURE CONTROL</p><h2>Logging session</h2></div>
+            <span id="logger-mode" class="mode-pill">DISCONNECTED</span>
+          </div>
+          <div class="capture-stats">
+            <div><span>Logged frames</span><strong id="session-frames">—</strong></div>
+            <div><span>Written to SD</span><strong id="session-bytes">—</strong></div>
+          </div>
+          <div class="loss-row">
+            <span>RAM drops <b id="loss-ram">—</b></span>
+            <span>FIFO drops <b id="loss-fifo">—</b></span>
+            <span>SD errors <b id="write-errors">—</b></span>
+          </div>
+          <div class="capture-actions">
+            <button id="start-button" class="button button-start" disabled>
+              <span class="record-dot"></span>Start logging
+            </button>
+            <button id="stop-button" class="button button-stop" disabled>
+              <span class="stop-square"></span>Stop logging
+            </button>
+          </div>
+          <p class="helper-text">Starting reloads CAN settings from SD. The physical button remains available.</p>
+        </article>
+
+        <article class="panel settings-panel">
+          <div class="section-heading compact-heading">
+            <div><p class="eyebrow">DEVICE CONFIGURATION</p><h2>CAN settings</h2></div>
+            <div class="settings-actions">
+              <button id="load-button" class="button button-small button-outline" disabled>Load SD</button>
+              <button id="save-button" class="button button-small button-outline" disabled>Save SD</button>
+            </div>
+          </div>
+          <div id="settings-grid" class="settings-grid">
+            <p class="empty-settings">Connect to the logger to load its current settings.</p>
+          </div>
+          <div class="settings-footer">
+            <button id="defaults-button" class="text-button" disabled>Restore defaults</button>
+            <span id="settings-hint">Connect to load settings; changes are available in standby.</span>
+          </div>
+        </article>
+      </section>
+
+      <section class="panel activity-panel">
+        <div class="section-heading compact-heading">
+          <div><p class="eyebrow">DEVICE MESSAGES</p><h2>Activity</h2></div>
+          <button id="clear-log-button" class="text-button">Clear</button>
+        </div>
+        <div id="activity-log" class="activity-log" role="log" aria-live="polite">
+          <p class="activity-empty">Connection and command responses will appear here.</p>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <span>CAN Logger Console <span class="footer-dot">·</span> Protocol v1</span>
+      <span id="last-update">No telemetry received</span>
+    </footer>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

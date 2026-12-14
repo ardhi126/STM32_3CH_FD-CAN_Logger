@@ -8,6 +8,9 @@ are case-sensitive. The maximum command length is 127 bytes.
 The current development USB IDs are VID `0xCAFE`, PID `0x4010`; replace these
 with IDs assigned to the product before production distribution.
 
+A browser-based Web Serial console is available in [`web/`](../web/). See
+[`web/README.md`](../web/README.md) for local launch instructions.
+
 ## Live status packet
 
 When CDC is configured, the firmware sends one 42-byte binary status frame
