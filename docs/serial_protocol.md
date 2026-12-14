@@ -56,6 +56,14 @@ rates are measured over the preceding 500 ms and saturate at 65535.
 | `SAVE` | Writes the current settings to `0:/CANCFG.TXT` on the SD card. |
 | `LOAD` | Reads `0:/CANCFG.TXT` and applies it. |
 | `DEFAULTS` | Applies defaults in RAM; follow with `SAVE` to persist them. |
+| `START` | Starts a new logging session; the SD configuration is read and applied first. |
+| `STOP` | Flushes and closes the current logging session. |
+
+`START` and `STOP` use the same start/stop lifecycle as the physical button;
+the button remains enabled. `START` is accepted only in standby and responds
+with `OK STARTED` or `ERR START_FAILED`. `STOP` is accepted only while logging
+and responds with `OK STOPPED` or `ERR STOP_FAILED`. Invalid-state requests
+return `ERR BUSY` or `ERR NOT_LOGGING`, respectively.
 
 `SET` is accepted only in standby. `SAVE`, `LOAD`, and `DEFAULTS` are also
 restricted to standby so that SD access or CAN reinitialization cannot

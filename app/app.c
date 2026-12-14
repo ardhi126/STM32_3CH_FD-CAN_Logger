@@ -1405,6 +1405,36 @@ static void app_usb_reply(const char *text)
     }
 }
 
+static void app_usb_start_logging(void)
+{
+    if (s_mode != APP_MODE_STANDBY)
+    {
+        app_usb_reply("ERR BUSY\r\n");
+        return;
+    }
+    if (app_sd_start())
+    {
+        app_usb_reply("OK STARTED\r\n");
+    }
+    else
+    {
+        app_usb_reply("ERR START_FAILED\r\n");
+    }
+}
+
+static void app_usb_stop_logging(void)
+{
+    if ((s_mode != APP_MODE_IDLE) && (s_mode != APP_MODE_RUNNING))
+    {
+        app_usb_reply("ERR NOT_LOGGING\r\n");
+        return;
+    }
+    app_stop_log();
+    app_usb_reply((s_mode == APP_MODE_STANDBY)
+                      ? "OK STOPPED\r\n"
+                      : "ERR STOP_FAILED\r\n");
+}
+
 static uint32_t app_parse_bus_name(const char *name)
 {
     if (strcmp(name, "CAN1") == 0)
@@ -1619,7 +1649,7 @@ static void app_usb_process_line(char *line)
     {
         app_usb_reply(
             "OK COMMANDS: HELP | GET | SET CAN1..CAN3 key value | "
-            "SAVE | LOAD | DEFAULTS\r\n");
+            "SAVE | LOAD | DEFAULTS | START | STOP\r\n");
     }
     else if ((count == 1U) && (strcmp(tokens[0], "GET") == 0))
     {
@@ -1654,6 +1684,14 @@ static void app_usb_process_line(char *line)
         {
             app_usb_reply("ERR CAN_APPLY_FAILED\r\n");
         }
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "START") == 0))
+    {
+        app_usb_start_logging();
+    }
+    else if ((count == 1U) && (strcmp(tokens[0], "STOP") == 0))
+    {
+        app_usb_stop_logging();
     }
     else
     {
