@@ -66,6 +66,10 @@ void Error_Handler(void);
 #define Sysuart_GPIO_Port GPIOA
 #define LED_Pin GPIO_PIN_5
 #define LED_GPIO_Port GPIOA
+#define LIN_TX_Pin GPIO_PIN_4
+#define LIN_TX_GPIO_Port GPIOC
+#define LIN_RX_Pin GPIO_PIN_5
+#define LIN_RX_GPIO_Port GPIOC
 #define SD_CS_Pin GPIO_PIN_2
 #define SD_CS_GPIO_Port GPIOD
 

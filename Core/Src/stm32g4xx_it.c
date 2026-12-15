@@ -273,17 +273,9 @@ void USB_HP_IRQHandler(void)
   /* USER CODE BEGIN USB_HP_IRQn 0 */
 
   /* USER CODE END USB_HP_IRQn 0 */
-  tud_int_handler(0U);
+  HAL_PCD_IRQHandler(&hpcd_USB_FS);
   /* USER CODE BEGIN USB_HP_IRQn 1 */
   /* USER CODE END USB_HP_IRQn 1 */
-}
-
-/**
-  * @brief This function handles USB low priority interrupts.
-  */
-void USB_LP_IRQHandler(void)
-{
-  tud_int_handler(0U);
 }
 
 /**
