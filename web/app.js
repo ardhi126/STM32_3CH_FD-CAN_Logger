@@ -54,7 +54,7 @@ const MODE_META = [
 
 const BUS_STATES = [
   { label: "Disabled", cls: "state-disabled", tone: "tone-dim" },
-  { label: "Error Active", cls: "state-active", tone: "" },
+  { label: "Active", cls: "state-active", tone: "" },
   { label: "Warning", cls: "state-warning", tone: "tone-warn" },
   { label: "Error Passive", cls: "state-error-passive", tone: "tone-warn" },
   { label: "Bus Off", cls: "state-bus-off", tone: "tone-err" },
@@ -65,12 +65,16 @@ const NOMINAL_PRESETS = [
   { label: "125k", value: 125_000 },
   { label: "250k", value: 250_000 },
   { label: "500k", value: 500_000 },
+  { label: "750k", value: 750_000 },
+  { label: "800k", value: 800_000 },
   { label: "1M", value: 1_000_000 }
 ];
 
 const DATA_PRESETS = [
+  { label: "500k", value: 500_000 },
   { label: "1M", value: 1_000_000 },
   { label: "2M", value: 2_000_000 },
+  { label: "3M", value: 3_000_000 },
   { label: "4M", value: 4_000_000 },
   { label: "5M", value: 5_000_000 }
 ];
@@ -153,10 +157,6 @@ function toWireValue(field, value) {
   return String(value);
 }
 
-/**
- * Computes changed fields in a protocol-safe order so immediate firmware
- * validation never sees an invalid intermediate combination (e.g. classic + brs=1).
- */
 function orderedChanges(current, next) {
   const raw = FIELDS.filter((field) => current[field] !== next[field]);
   if (raw.length <= 1) return raw;
@@ -204,7 +204,6 @@ function orderedChanges(current, next) {
 
 /* ============================================================================
  * Offline CANCFG.TXT Serializer & Strict Validator
- * Matches serial_protocol.md: version=1 + 10 required keys for can1..can3.
  * ========================================================================== */
 
 function serializeCanCfg(settingsList) {
@@ -509,8 +508,8 @@ class WebSerialTransport {
 
       const info = this.port.getInfo();
       const meta = info.usbVendorId !== undefined
-        ? `USB 0x${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")} : 0x${(info.usbProductId || 0).toString(16).toUpperCase().padStart(4, "0")}`
-        : "USB CDC Serial";
+        ? `0x${info.usbVendorId.toString(16).toUpperCase().padStart(4, "0")}:0x${(info.usbProductId || 0).toString(16).toUpperCase().padStart(4, "0")}`
+        : "USB CDC";
       return { cancelled: false, meta };
     } catch (err) {
       await this.close();
@@ -608,7 +607,7 @@ class DemoDeviceTransport {
     this.active = true;
     this.timer = setInterval(() => this.emitStatusFrame(), 500);
     setTimeout(() => { if (this.active) this.emitStatusFrame(); }, 60);
-    return { cancelled: false, meta: "Simulated STM32G474 · 2 Hz" };
+    return { cancelled: false, meta: "Sim G474 · 2 Hz" };
   }
 
   async close(reason = "Demo stopped") {
@@ -849,7 +848,7 @@ const dom = {
 const state = {
   connected: false,
   isDemo: false,
-  connMeta: "VID 0xCAFE : PID 0x4010",
+  connMeta: "0xCAFE:0x4010",
   busy: false,
   telemetryLive: false,
   settingsLoaded: false,
@@ -895,12 +894,13 @@ function applyTheme(theme, persist = true) {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", next === "light" ? "#eef2f6" : "#090d12");
 
-  // Show the icon/label for the mode you will switch TO
   const isLight = next === "light";
-  dom.themeIconSun.hidden = isLight;
-  dom.themeIconMoon.hidden = !isLight;
-  dom.themeLabel.textContent = isLight ? "Dark" : "Light";
-  dom.themeBtn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
+  if (dom.themeIconSun) dom.themeIconSun.toggleAttribute("hidden", isLight);
+  if (dom.themeIconMoon) dom.themeIconMoon.toggleAttribute("hidden", !isLight);
+  if (dom.themeLabel) dom.themeLabel.textContent = isLight ? "Dark" : "Light";
+  if (dom.themeBtn) {
+    dom.themeBtn.setAttribute("aria-label", isLight ? "Switch to dark theme" : "Switch to light theme");
+  }
 
   if (persist) {
     try { localStorage.setItem(THEME_STORAGE_KEY, next); } catch { /* noop */ }
@@ -1066,7 +1066,7 @@ function handleStatusFrame(pkt) {
   state.lastBytesSample = { bytes: pkt.sessionBytes, ts: now };
 
   dom.telemetryPill.classList.add("live");
-  dom.telemetryText.textContent = state.isDemo ? "Simulated live" : "Telemetry live";
+  dom.telemetryText.textContent = state.isDemo ? "Sim live" : "Live";
   dom.seqBadge.textContent = `SEQ ${pkt.sequence}`;
 
   const meta = MODE_META[pkt.mode] || { name: "Unknown", cls: "" };
@@ -1099,8 +1099,11 @@ function handleStatusFrame(pkt) {
     const stateEl = $(`#ch-state-${n}`);
     stateEl.textContent = bus.label.toUpperCase();
     stateEl.className = `state-pill ${bus.cls}`;
+    stateEl.title = ch.state === 1
+      ? "CAN protocol state 1: Error Active (normal healthy state)"
+      : `CAN protocol state ${ch.state}: ${bus.label}`;
 
-    $(`#ch-card-${n}`).className = `channel-pane ${bus.tone}`;
+    $(`#ch-card-${n}`).className = `graph-pane ${bus.tone}`;
     renderSparkline(n, hist);
   });
 
@@ -1122,9 +1125,9 @@ function renderSparkline(channelNum, samples) {
     return;
   }
 
-  const width = 240;
-  const height = 40;
-  const padTop = 4;
+  const width = 480;
+  const height = 84;
+  const padTop = 6;
   const padBottom = 3;
   const maxVal = Math.max(100, ...samples);
   const stepX = width / Math.max(1, PROTOCOL.SPARK_POINTS - 1);
@@ -1189,7 +1192,6 @@ function handleDeviceLine(line) {
         state.deviceSettings[i] = state.pendingGetBatch[i];
 
         if (isInitialSync && state.offlineEdited) {
-          // Keep user's offline draft intact so they can review diffs and Apply all
           refreshChannelDirtyVisuals(i);
           if (isChannelDirty(i)) preservedOfflineDiffs = true;
         } else if (isInitialSync || !hadLiveDraft) {
@@ -1205,10 +1207,10 @@ function handleDeviceLine(line) {
     state.offlineEdited = false;
 
     if (preservedOfflineDiffs) {
-      logEntry("info", "Kept your offline configuration edits — click Apply all to push to device or Reset to match device.");
-      dom.settingsStatus.textContent = "Offline edits differ from device RAM. Click Apply all to send, or Reset per channel.";
+      logEntry("info", "Kept offline edits — click Apply all or Reset.");
+      dom.settingsStatus.textContent = "Offline edits differ from SD/RAM.";
     } else {
-      dom.settingsStatus.textContent = "Synced with device RAM. Apply changes, then Save SD (or export CANCFG.TXT).";
+      dom.settingsStatus.textContent = "Loaded SD config & synced RAM.";
     }
 
     updateChannelConfigSummaries();
@@ -1258,7 +1260,7 @@ function resolveWaiterIfMatched(line, category) {
 }
 
 /* ============================================================================
- * Settings Panel & Offline SD Card Prep
+ * Middle Column: CAN 1 / CAN 2 / CAN 3 Controls
  * ========================================================================== */
 
 function buildSettingsCards() {
@@ -1268,63 +1270,70 @@ function buildSettingsCards() {
   for (let idx = 0; idx < 3; idx++) {
     const ch = idx + 1;
     const card = document.createElement("section");
-    card.className = "ch-settings-card";
+    card.className = "ch-control-row";
     card.dataset.channel = String(ch);
 
     card.innerHTML = `
-      <div class="ch-settings-head">
-        <strong>CAN ${ch}</strong>
+      <div class="ch-control-head">
+        <div class="ch-control-title">
+          <span class="ch-idx">0${ch}</span>
+          <h2>CAN ${ch} CONTROL</h2>
+        </div>
         <div class="ch-badge-row">
-          <span class="mini-pill" data-badge="normal" hidden title="Listen-only disabled: node may ACK bus traffic">NORMAL ACK</span>
+          <span class="mini-pill" data-badge="normal" hidden title="Listen-only disabled: node may ACK bus traffic">ACK</span>
           <span class="mini-pill" data-badge="dirty" hidden>EDITED</span>
         </div>
       </div>
 
-      <label class="field">
-        <div class="field-label-row">
-          <span class="field-label">Protocol mode</span>
-        </div>
-        <select data-field="mode">
-          <option value="classic">Classic CAN</option>
-          <option value="fd">CAN FD</option>
-        </select>
-      </label>
+      <div class="ch-inputs-grid">
+        <label class="field">
+          <div class="field-label-row">
+            <span class="field-label">Mode</span>
+          </div>
+          <select data-field="mode">
+            <option value="classic">Classic</option>
+            <option value="fd">CAN FD</option>
+          </select>
+        </label>
 
-      <label class="field">
-        <div class="field-label-row">
-          <span class="field-label">Nominal bitrate</span>
-          <span class="field-note">10k–1M</span>
-        </div>
-        <input data-field="nominal_bitrate" type="number" min="10000" max="1000000" step="1000">
-        <div class="presets" data-presets="nominal_bitrate">
-          ${NOMINAL_PRESETS.map((p) => `<button type="button" class="preset-btn" data-val="${p.value}">${p.label}</button>`).join("")}
-        </div>
-      </label>
+        <label class="field">
+          <div class="field-label-row">
+            <span class="field-label">Nominal</span>
+            <span class="field-note">10k–1M</span>
+          </div>
+          <input data-field="nominal_bitrate" type="number" min="10000" max="1000000" step="1000">
+          <div class="presets" data-presets="nominal_bitrate">
+            ${NOMINAL_PRESETS.map((p) => `<button type="button" class="preset-btn" data-val="${p.value}">${p.label}</button>`).join("")}
+          </div>
+        </label>
 
-      <label class="field">
-        <div class="field-label-row">
-          <span class="field-label">Data bitrate</span>
-          <span class="field-note">FD only · 10k–5M</span>
-        </div>
-        <input data-field="data_bitrate" type="number" min="10000" max="5000000" step="1000">
-        <div class="presets" data-presets="data_bitrate">
-          ${DATA_PRESETS.map((p) => `<button type="button" class="preset-btn" data-val="${p.value}">${p.label}</button>`).join("")}
-        </div>
-      </label>
-
-      <div class="checks-grid">
-        <label class="check-item"><input data-field="enabled" type="checkbox"><span>Enabled</span></label>
-        <label class="check-item"><input data-field="brs" type="checkbox"><span>BRS</span></label>
-        <label class="check-item"><input data-field="listen_only" type="checkbox"><span>Listen only</span></label>
-        <label class="check-item"><input data-field="auto_retransmission" type="checkbox"><span>Auto retry</span></label>
-        <label class="check-item"><input data-field="accept_standard" type="checkbox"><span>Std 11-bit</span></label>
-        <label class="check-item"><input data-field="accept_extended" type="checkbox"><span>Ext 29-bit</span></label>
-        <label class="check-item"><input data-field="accept_remote" type="checkbox"><span>Remote RTR</span></label>
+        <label class="field">
+          <div class="field-label-row">
+            <span class="field-label">Data</span>
+            <span class="field-note">10k–5M</span>
+          </div>
+          <input data-field="data_bitrate" type="number" min="10000" max="5000000" step="1000">
+          <div class="presets" data-presets="data_bitrate">
+            ${DATA_PRESETS.map((p) => `<button type="button" class="preset-btn" data-val="${p.value}">${p.label}</button>`).join("")}
+          </div>
+        </label>
       </div>
 
-      <div class="ch-card-actions">
-        <button type="button" class="btn btn-apply" data-action="apply" disabled>Apply CAN ${ch}</button>
-        <button type="button" class="btn btn-xs btn-ghost" data-action="revert" disabled title="Revert changes on CAN ${ch}">Reset</button>
+      <div class="ch-bottom-bar">
+        <div class="checks-strip">
+          <label class="check-item"><input data-field="enabled" type="checkbox"><span>On</span></label>
+          <label class="check-item"><input data-field="brs" type="checkbox"><span>BRS</span></label>
+          <label class="check-item"><input data-field="listen_only" type="checkbox"><span>Listen</span></label>
+          <label class="check-item"><input data-field="auto_retransmission" type="checkbox"><span>Retry</span></label>
+          <label class="check-item"><input data-field="accept_standard" type="checkbox"><span>Std</span></label>
+          <label class="check-item"><input data-field="accept_extended" type="checkbox"><span>Ext</span></label>
+          <label class="check-item"><input data-field="accept_remote" type="checkbox"><span>RTR</span></label>
+        </div>
+
+        <div class="ch-card-actions">
+          <button type="button" class="btn btn-apply" data-action="apply" disabled>Apply</button>
+          <button type="button" class="btn btn-xs btn-ghost" data-action="revert" disabled title="Revert changes on CAN ${ch}">Reset</button>
+        </div>
       </div>
     `;
 
@@ -1340,7 +1349,6 @@ function buildSettingsCards() {
           if (draft.mode === "classic") {
             draft.brs = false;
             card.querySelector('[data-field="brs"]').checked = false;
-            // Ensure classic mode always retains a valid data_bitrate for CANCFG.TXT
             if (!Number.isInteger(draft.data_bitrate) ||
                 draft.data_bitrate < PROTOCOL.DATA_MIN ||
                 draft.data_bitrate > PROTOCOL.DATA_MAX) {
@@ -1475,19 +1483,19 @@ async function handleImportCanCfg(file) {
     updateChannelConfigSummaries();
     syncControls();
 
-    logEntry("ok", `Imported ${file.name} (validated v${PROTOCOL.VERSION}, 30 keys across CAN1–CAN3)`);
+    logEntry("ok", `Imported ${file.name} (v${PROTOCOL.VERSION}, 30 keys valid)`);
     dom.settingsStatus.textContent = state.connected
-      ? `Loaded ${file.name} into editor. Review EDITED channels and click Apply all, then Save SD.`
-      : `Loaded ${file.name} into Offline SD Prep. Edit values or Export CANCFG.TXT when ready.`;
+      ? `Imported ${file.name} — Apply all, then Save SD.`
+      : `Imported ${file.name} into offline prep.`;
   } catch (err) {
     logEntry("err", `Import failed for ${file.name}: ${err.message}`);
     if (Array.isArray(err.details)) {
       err.details.slice(0, 12).forEach((detail) => logEntry("err", `  • ${detail}`));
       if (err.details.length > 12) {
-        logEntry("err", `  • …and ${err.details.length - 12} more validation error(s)`);
+        logEntry("err", `  • …and ${err.details.length - 12} more error(s)`);
       }
     }
-    dom.settingsStatus.textContent = `Could not import ${file.name}: ${err.message} (see console).`;
+    dom.settingsStatus.textContent = `Import error: ${err.message}`;
   }
 }
 
@@ -1504,17 +1512,11 @@ function handleExportCanCfg() {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
 
-    const anyLiveUnapplied = state.connected && [0, 1, 2].some((i) => isChannelDirty(i));
-    logEntry(
-      "ok",
-      anyLiveUnapplied
-        ? "Exported CANCFG.TXT from current editor drafts (includes unapplied channel edits)"
-        : "Exported CANCFG.TXT (version=1, ready for SD card root 0:/CANCFG.TXT)"
-    );
-    dom.settingsStatus.textContent = "Downloaded CANCFG.TXT — copy it to the root of the logger's SD card.";
+    logEntry("ok", "Exported CANCFG.TXT for SD card root (0:/CANCFG.TXT)");
+    dom.settingsStatus.textContent = "Exported CANCFG.TXT to SD root.";
   } catch (err) {
     logEntry("err", `Export blocked: ${err.message}`);
-    dom.settingsStatus.textContent = `Cannot export CANCFG.TXT until validation errors are fixed.`;
+    dom.settingsStatus.textContent = "Fix validation errors before export.";
   }
 }
 
@@ -1529,7 +1531,7 @@ function syncControls() {
   const offlineMode = !connected;
 
   dom.connDot.className = `dot ${connected ? (isDemo ? "demo" : "connected") : ""}`;
-  dom.connStatus.textContent = connected ? (isDemo ? "Demo Simulator" : "Connected") : "Disconnected";
+  dom.connStatus.textContent = connected ? (isDemo ? "Demo" : "Connected") : "Disconnected";
   dom.connMeta.textContent = state.connMeta;
 
   dom.connectBtn.hidden = connected;
@@ -1540,13 +1542,12 @@ function syncControls() {
   dom.startBtn.disabled = !inStandby || busy;
   dom.stopBtn.disabled = !isLogging || busy;
 
-  // Settings mode badge & footer status
   if (offlineMode) {
     dom.settingsModeBadge.textContent = "OFFLINE SD PREP";
     dom.settingsModeBadge.className = "mode-pill mode-offline";
     dom.footerMode.textContent = "Offline SD Prep";
   } else if (inStandby) {
-    dom.settingsModeBadge.textContent = "STANDBY · EDITABLE";
+    dom.settingsModeBadge.textContent = "STANDBY";
     dom.settingsModeBadge.className = "mode-pill mode-standby";
     dom.footerMode.textContent = isDemo ? "Demo Simulator" : "USB CDC Connected";
   } else {
@@ -1564,7 +1565,7 @@ function syncControls() {
 
   dom.applyAllBtn.hidden = !connected || dirtyChannels.length === 0;
   dom.applyAllBtn.disabled = !inStandby || !settingsLoaded || busy || !allCardsValid;
-  dom.applyAllBtn.textContent = dirtyChannels.length > 1 ? `Apply all (${dirtyChannels.length})` : "Apply changes";
+  dom.applyAllBtn.textContent = dirtyChannels.length > 1 ? `Apply all (${dirtyChannels.length})` : "Apply all";
 
   dom.refreshBtn.disabled = !connected || busy;
   dom.loadBtn.disabled = !inStandby || busy;
@@ -1615,7 +1616,7 @@ function syncControls() {
 }
 
 /* ============================================================================
- * Device Actions
+ * Device Actions (Loads SD config on connect)
  * ========================================================================== */
 
 async function withBusy(statusMessage, fn) {
@@ -1633,6 +1634,15 @@ async function withBusy(statusMessage, fn) {
 
 async function fetchSettings({ silent = false } = {}) {
   await sendCommand("GET", { expect: "get", timeoutMs: 2500, silent });
+}
+
+async function loadSdAndSyncSettings() {
+  try {
+    await sendCommand("LOAD", { expect: "ok-or-err", timeoutMs: 2500 });
+  } catch (err) {
+    logEntry("warn", `LOAD on connect returned ${err.message}; syncing via GET`);
+  }
+  await fetchSettings({ silent: true });
 }
 
 async function applyChannel(idx) {
@@ -1655,7 +1665,7 @@ async function applyChannels(indices) {
   }
 
   const label = targets.length === 1 ? `CAN ${targets[0] + 1}` : `${targets.length} channels`;
-  await withBusy(`Applying settings to ${label}…`, async () => {
+  await withBusy(`Applying to ${label}…`, async () => {
     let appliedAny = false;
     try {
       for (const idx of targets) {
@@ -1673,13 +1683,13 @@ async function applyChannels(indices) {
       }
       if (appliedAny) state.ramDiffersFromSd = true;
       await fetchSettings({ silent: true });
-      dom.settingsStatus.textContent = `Updated ${label} in RAM. Click Save SD to persist to CANCFG.TXT.`;
+      dom.settingsStatus.textContent = `Updated ${label} — Save SD to persist.`;
     } catch (err) {
       logEntry("err", `Apply halted: ${err.message}`);
       if (appliedAny) state.ramDiffersFromSd = true;
       targets.forEach((idx) => { state.draftSettings[idx] = { ...state.deviceSettings[idx] }; });
       await fetchSettings({ silent: true }).catch(() => {});
-      dom.settingsStatus.textContent = `Device rejected a setting (${err.message}); resynced actual values.`;
+      dom.settingsStatus.textContent = `Rejected (${err.message}); resynced.`;
     }
   });
 }
@@ -1733,31 +1743,14 @@ async function connect({ demo = false, filterByVidPid = true } = {}) {
     state.history = [[], [], []];
 
     syncControls();
-    logEntry("ok", demo ? "Demo simulator started (42-byte binary + ASCII protocol)" : `Connected (${result.meta})`);
+    logEntry("ok", demo ? "Demo simulator started" : `Connected (${result.meta})`);
 
-    await withBusy(demo ? "Loading channel settings from device…" : "Loading saved CAN settings from SD…", async () => {
-      let sdLoadError = null;
-      if (!demo) {
-        try {
-          await sendCommand("LOAD", { timeoutMs: 3000 });
-        } catch (err) {
-          sdLoadError = err;
-          logEntry("warn", `Could not load CANCFG.TXT from SD: ${err.message}`);
-        }
-      }
-
+    await withBusy("Loading SD settings (LOAD)…", async () => {
       try {
-        await fetchSettings();
-        if (sdLoadError) {
-          dom.settingsStatus.textContent = `SD restore failed (${sdLoadError.message}); showing current device RAM settings.`;
-        } else if (!demo) {
-          dom.settingsStatus.textContent = "Loaded CANCFG.TXT from SD and synchronized channel settings.";
-        }
+        await loadSdAndSyncSettings();
       } catch (err) {
-        logEntry("warn", `Initial settings read did not complete: ${err.message}`);
-        dom.settingsStatus.textContent = sdLoadError
-          ? `SD restore failed (${sdLoadError.message}); settings read failed (${err.message}). Try Refresh.`
-          : `Connected, but settings read failed (${err.message}). Try Refresh.`;
+        logEntry("warn", `Initial SD load/GET failed: ${err.message}`);
+        dom.settingsStatus.textContent = "Connected — try Load SD or GET.";
       }
     });
   } catch (err) {
@@ -1793,19 +1786,18 @@ function handleTransportClosed(reason) {
   state.lastSeq = null;
   state.lastBytesSample = null;
   state.loggingStartedAt = null;
-  state.connMeta = "VID 0xCAFE : PID 0x4010";
+  state.connMeta = "0xCAFE:0x4010";
   state.peaks = [0, 0, 0];
   state.history = [[], [], []];
   state.deviceSettings = [defaultChannelSettings(), defaultChannelSettings(), defaultChannelSettings()];
 
-  // Retain real hardware settings in offline editor after disconnect; reset after Demo
   if (!hadLiveSettings) {
     state.draftSettings = [defaultChannelSettings(), defaultChannelSettings(), defaultChannelSettings()];
     state.offlineEdited = false;
   }
 
   dom.telemetryPill.classList.remove("live");
-  dom.telemetryText.textContent = "Waiting for device";
+  dom.telemetryText.textContent = "Waiting";
   dom.seqBadge.textContent = "SEQ —";
   dom.modePill.textContent = "DISCONNECTED";
   dom.modePill.className = "mode-pill mode-disconnected";
@@ -1831,15 +1823,15 @@ function handleTransportClosed(reason) {
     $(`#ch-total-${i}`).textContent = "—";
     $(`#ch-state-${i}`).textContent = "NO DATA";
     $(`#ch-state-${i}`).className = "state-pill state-unknown";
-    $(`#ch-card-${i}`).className = "channel-pane tone-dim";
+    $(`#ch-card-${i}`).className = "graph-pane tone-dim";
     renderSparkline(i, []);
     syncSettingsCardFromDraft(i - 1);
   }
 
   updateChannelConfigSummaries();
   dom.settingsStatus.textContent = hadLiveSettings
-    ? "Offline SD Prep active (kept last device settings). Edit or export CANCFG.TXT."
-    : "Offline SD Prep active — edit channels and export CANCFG.TXT, or connect a logger.";
+    ? "Offline prep (kept last device settings)."
+    : "Offline prep — export CANCFG.TXT or connect.";
   dom.footerUpdate.textContent = "No telemetry received";
 
   syncControls();
@@ -1904,13 +1896,12 @@ function init() {
   dom.disconnectBtn.addEventListener("click", disconnect);
 
   dom.startBtn.addEventListener("click", () =>
-    runSimpleAction("START", { busyMsg: "Starting logging session…", reloadSettings: true, resetAllDrafts: true })
+    runSimpleAction("START", { busyMsg: "Starting logging…", reloadSettings: true, resetAllDrafts: true })
   );
   dom.stopBtn.addEventListener("click", () =>
-    runSimpleAction("STOP", { busyMsg: "Flushing and stopping capture…" })
+    runSimpleAction("STOP", { busyMsg: "Stopping capture…" })
   );
 
-  // Offline & online CANCFG.TXT tools
   dom.importCfgBtn.addEventListener("click", () => dom.cfgFileInput.click());
   dom.cfgFileInput.addEventListener("change", async () => {
     const file = dom.cfgFileInput.files && dom.cfgFileInput.files[0];
@@ -1921,16 +1912,16 @@ function init() {
 
   dom.applyAllBtn.addEventListener("click", () => applyChannels([0, 1, 2]));
   dom.refreshBtn.addEventListener("click", () =>
-    withBusy("Reading settings from device…", () => fetchSettings().catch((e) => logEntry("err", e.message)))
+    withBusy("Reading GET…", () => fetchSettings().catch((e) => logEntry("err", e.message)))
   );
   dom.loadBtn.addEventListener("click", () =>
-    runSimpleAction("LOAD", { busyMsg: "Loading CANCFG.TXT from SD…", reloadSettings: true, resetAllDrafts: true })
+    runSimpleAction("LOAD", { busyMsg: "Loading CANCFG.TXT…", reloadSettings: true, resetAllDrafts: true })
   );
   dom.saveBtn.addEventListener("click", () =>
-    runSimpleAction("SAVE", { busyMsg: "Writing CANCFG.TXT to SD…" })
+    runSimpleAction("SAVE", { busyMsg: "Saving CANCFG.TXT…" })
   );
   dom.sdQuickSaveBtn.addEventListener("click", () =>
-    runSimpleAction("SAVE", { busyMsg: "Writing CANCFG.TXT to SD…" })
+    runSimpleAction("SAVE", { busyMsg: "Saving CANCFG.TXT…" })
   );
   dom.defaultsBtn.addEventListener("click", () => {
     if (!state.connected) {
@@ -1939,25 +1930,24 @@ function init() {
       for (let i = 0; i < 3; i++) syncSettingsCardFromDraft(i);
       updateChannelConfigSummaries();
       syncControls();
-      logEntry("info", "Restored firmware default values in Offline SD Prep.");
-      dom.settingsStatus.textContent = "Offline editor reset to firmware defaults.";
+      logEntry("info", "Restored defaults in offline prep.");
+      dom.settingsStatus.textContent = "Reset to firmware defaults.";
       return;
     }
 
     if (!window.confirm("Restore firmware default settings in RAM for all 3 CAN channels?\n\nYou will still need to click Save SD to persist them.")) {
       return;
     }
-    runSimpleAction("DEFAULTS", { busyMsg: "Restoring defaults in RAM…", reloadSettings: true, resetAllDrafts: true });
+    runSimpleAction("DEFAULTS", { busyMsg: "Restoring defaults…", reloadSettings: true, resetAllDrafts: true });
   });
 
-  // Console controls
   dom.consoleFilters.addEventListener("click", (e) => {
     const btn = e.target.closest(".filter-btn");
     if (btn) applyConsoleFilter(btn.dataset.filter);
   });
 
   dom.consoleGetBtn.addEventListener("click", () =>
-    withBusy("Reading settings…", () => fetchSettings().catch((e) => logEntry("err", e.message)))
+    withBusy("Reading GET…", () => fetchSettings().catch((e) => logEntry("err", e.message)))
   );
   dom.consoleHelpBtn.addEventListener("click", () =>
     sendCommand("HELP", { expect: "none" }).catch((e) => logEntry("err", e.message))
@@ -2001,4 +1991,17 @@ function init() {
   syncControls();
 }
 
-init();
+window.addEventListener("error", (event) => {
+  if (dom.consoleLog) logEntry("err", `UI error: ${event.message}`);
+});
+
+window.addEventListener("unhandledrejection", (event) => {
+  const msg = event.reason && event.reason.message ? event.reason.message : String(event.reason);
+  if (dom.consoleLog) logEntry("err", `Unhandled error: ${msg}`);
+});
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", init);
+} else {
+  init();
+}
