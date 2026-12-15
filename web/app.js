@@ -1735,12 +1735,29 @@ async function connect({ demo = false, filterByVidPid = true } = {}) {
     syncControls();
     logEntry("ok", demo ? "Demo simulator started (42-byte binary + ASCII protocol)" : `Connected (${result.meta})`);
 
-    await withBusy("Loading channel settings from device…", async () => {
+    await withBusy(demo ? "Loading channel settings from device…" : "Loading saved CAN settings from SD…", async () => {
+      let sdLoadError = null;
+      if (!demo) {
+        try {
+          await sendCommand("LOAD", { timeoutMs: 3000 });
+        } catch (err) {
+          sdLoadError = err;
+          logEntry("warn", `Could not load CANCFG.TXT from SD: ${err.message}`);
+        }
+      }
+
       try {
         await fetchSettings();
+        if (sdLoadError) {
+          dom.settingsStatus.textContent = `SD restore failed (${sdLoadError.message}); showing current device RAM settings.`;
+        } else if (!demo) {
+          dom.settingsStatus.textContent = "Loaded CANCFG.TXT from SD and synchronized channel settings.";
+        }
       } catch (err) {
-        logEntry("warn", `Initial GET did not complete: ${err.message}`);
-        dom.settingsStatus.textContent = "Connected, waiting for device response (try Refresh).";
+        logEntry("warn", `Initial settings read did not complete: ${err.message}`);
+        dom.settingsStatus.textContent = sdLoadError
+          ? `SD restore failed (${sdLoadError.message}); settings read failed (${err.message}). Try Refresh.`
+          : `Connected, but settings read failed (${err.message}). Try Refresh.`;
       }
     });
   } catch (err) {

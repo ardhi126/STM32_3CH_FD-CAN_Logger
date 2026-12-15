@@ -28,6 +28,9 @@ page over HTTPS. The serial port's baud-rate setting is ignored by the logger.
   functional.
 - Reads, updates, saves, loads, and restores CAN configuration using the
   documented `GET`, `SET`, `SAVE`, `LOAD`, and `DEFAULTS` commands.
+- Loads `0:/CANCFG.TXT` automatically on live serial connection, then reads the
+  applied channel settings. If the SD restore fails, the current device RAM
+  settings are still read and the failure is shown in the status and console.
 
 See [the serial protocol](../docs/serial_protocol.md) for the packet layout and
 supported settings.

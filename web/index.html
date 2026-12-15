@@ -85,6 +85,46 @@
       <strong>Device reported ERROR mode.</strong> Capture and configuration are locked until the fault clears (check SD card media or power-cycle the logger, and inspect the console below).
     </div>
 
+    <section class="settings-tools-bar" aria-label="CAN configuration tools">
+      <div class="settings-title-wrap">
+        <span class="kicker">CHANNEL CONFIGURATION &amp; OFFLINE SD PREP</span>
+        <div class="settings-title-row">
+          <h2 id="settings-heading">CAN Settings</h2>
+          <span id="settings-mode-badge" class="mode-pill mode-offline">OFFLINE SD PREP</span>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <input id="cfg-file-input" type="file" accept=".txt,text/plain" hidden>
+        <div class="toolbar-group" aria-label="Offline SD card file tools">
+          <button id="import-cfg-btn" class="btn btn-xs btn-outline" type="button" title="Import and validate a CANCFG.TXT file from disk or SD card">
+            Import CANCFG.TXT
+          </button>
+          <button id="export-cfg-btn" class="btn btn-xs btn-outline" type="button" title="Download CANCFG.TXT ready to copy onto the logger SD card">
+            Export CANCFG.TXT
+          </button>
+        </div>
+        <div class="toolbar-group" aria-label="Device configuration actions">
+          <button id="apply-all-btn" class="btn btn-xs btn-apply" type="button" hidden>
+            Apply all
+          </button>
+          <button id="refresh-btn" class="btn btn-xs btn-ghost" type="button" disabled title="Read current RAM settings (GET)">
+            Refresh
+          </button>
+          <button id="load-btn" class="btn btn-xs btn-ghost" type="button" disabled title="Load 0:/CANCFG.TXT from SD card">
+            Load SD
+          </button>
+          <button id="save-btn" class="btn btn-xs btn-outline" type="button" disabled title="Write current RAM settings to 0:/CANCFG.TXT">
+            <span id="save-dirty-dot" class="dirty-dot" hidden aria-hidden="true"></span>
+            Save SD
+          </button>
+          <button id="defaults-btn" class="btn btn-xs btn-ghost" type="button" title="Reset all channels to firmware default settings">
+            Defaults
+          </button>
+        </div>
+      </div>
+    </section>
+
     <main class="workbench-main">
       <!-- Live Bus Telemetry Strip -->
       <section class="telemetry-strip" aria-label="CAN bus telemetry">
@@ -261,46 +301,6 @@
         </article>
 
         <article class="pane settings-pane" aria-labelledby="settings-heading">
-          <div class="pane-head settings-head">
-            <div class="settings-title-wrap">
-              <span class="kicker">CHANNEL CONFIGURATION &amp; OFFLINE SD PREP</span>
-              <div class="settings-title-row">
-                <h2 id="settings-heading">CAN Settings</h2>
-                <span id="settings-mode-badge" class="mode-pill mode-offline">OFFLINE SD PREP</span>
-              </div>
-            </div>
-
-            <div class="toolbar">
-              <input id="cfg-file-input" type="file" accept=".txt,text/plain" hidden>
-              <div class="toolbar-group" aria-label="Offline SD card file tools">
-                <button id="import-cfg-btn" class="btn btn-xs btn-outline" type="button" title="Import and validate a CANCFG.TXT file from disk or SD card">
-                  Import CANCFG.TXT
-                </button>
-                <button id="export-cfg-btn" class="btn btn-xs btn-outline" type="button" title="Download CANCFG.TXT ready to copy onto the logger SD card">
-                  Export CANCFG.TXT
-                </button>
-              </div>
-              <div class="toolbar-group" aria-label="Device configuration actions">
-                <button id="apply-all-btn" class="btn btn-xs btn-apply" type="button" hidden>
-                  Apply all
-                </button>
-                <button id="refresh-btn" class="btn btn-xs btn-ghost" type="button" disabled title="Read current RAM settings (GET)">
-                  Refresh
-                </button>
-                <button id="load-btn" class="btn btn-xs btn-ghost" type="button" disabled title="Load 0:/CANCFG.TXT from SD card">
-                  Load SD
-                </button>
-                <button id="save-btn" class="btn btn-xs btn-outline" type="button" disabled title="Write current RAM settings to 0:/CANCFG.TXT">
-                  <span id="save-dirty-dot" class="dirty-dot" hidden aria-hidden="true"></span>
-                  Save SD
-                </button>
-                <button id="defaults-btn" class="btn btn-xs btn-ghost" type="button" title="Reset all channels to firmware default settings">
-                  Defaults
-                </button>
-              </div>
-            </div>
-          </div>
-
           <div id="settings-grid" class="settings-grid"></div>
 
           <div class="settings-bar">
@@ -310,7 +310,8 @@
       </section>
 
       <!-- Bottom Full-Width Console Dock -->
-      <section class="pane console-pane" aria-labelledby="console-heading">
+      <details class="pane console-pane">
+        <summary class="console-summary">Open device console · ASCII protocol &amp; validation log</summary>
         <div class="console-head">
           <div class="console-title-row">
             <span class="kicker">ASCII PROTOCOL &amp; VALIDATION LOG</span>
@@ -346,7 +347,7 @@
           >
           <button id="console-send-btn" class="btn btn-xs btn-primary" type="submit" disabled>Send</button>
         </form>
-      </section>
+      </details>
     </main>
 
     <footer class="statusbar">
