@@ -69,6 +69,9 @@ compile_commands.json
 # ---------- PC converter build / sample artifacts (source is committed) ----------
 bin_Converter_App/CANLOG.*
 bin_Converter_App/*.exe
+bin_Converter_App/*.asc
+bin_Converter_App/*.csv
+bin_Converter_App/*.bin
 
 # ---------- OS ----------
 .DS_Store
