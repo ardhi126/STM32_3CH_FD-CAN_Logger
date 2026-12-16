@@ -476,8 +476,19 @@ int main(int argc, char **argv)
     }
     if ((have == COMPACT_HEADER_SIZE) &&
         (memcmp(in_buf, COMPACT_MAGIC_PREFIX,
-                sizeof(COMPACT_MAGIC_PREFIX)) == 0) &&
-        ((in_buf[7] == '2') || (in_buf[7] == '3'))) {
+                sizeof(COMPACT_MAGIC_PREFIX)) == 0)) {
+        if ((in_buf[7] != '2') && (in_buf[7] != '3')) {
+            fprintf(stderr, "%s: unsupported CANLOG format version '%c'\n",
+                    prog, in_buf[7]);
+            if (in_fp != stdin)
+                fclose(in_fp);
+            if (g_out_fp != stdout)
+                fclose(g_out_fp);
+            free(derived_out_path);
+            free(in_buf);
+            free(g_out);
+            return 1;
+        }
         compact_version = (unsigned)(in_buf[7] - '0');
         if ((in_buf[8] != (char)compact_version) || (in_buf[9] != 0u) ||
             (in_buf[10] != COMPACT_HEADER_SIZE) || (in_buf[11] != 0u) ||

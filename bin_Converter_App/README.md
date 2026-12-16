@@ -13,7 +13,9 @@ canlog2csv LOG00000.BIN -f asc -o out.asc
 The logger writes one numbered file per logging session (`LOG00000.BIN`,
 `LOG00001.BIN`, ... selected by button press), so convert whichever file(s)
 you want. The converter detects compact v3/v2 files and older headerless
-captures.
+captures. Rebuild the converter from this source when updating the logger
+firmware: older converter executables do not recognize v3 captures and may
+misread them as legacy records.
 
 ## Input format
 
