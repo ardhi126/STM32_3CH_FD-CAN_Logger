@@ -17,22 +17,27 @@ die "bad header: $hdr\n"
 my $n = 0;
 read($bf, my $header, 16);
 my $compact = defined($header) && length($header) == 16 &&
-              substr($header, 0, 8) eq 'CANLOGV2';
+              substr($header, 0, 7) eq 'CANLOGV' &&
+              (substr($header, 7, 1) eq '2' || substr($header, 7, 1) eq '3');
+my $compact_version = $compact ? substr($header, 7, 1) : 0;
 if ($compact) {
     my ($version, $header_len, $reserved) = unpack('v v V', substr($header, 8));
     die "invalid compact header\n"
-        unless $version == 2 && $header_len == 16 && $reserved == 0;
+        unless $version == $compact_version && $header_len == 16 && $reserved == 0;
 } else {
     seek($bf, 0, 0) or die "seek $bin: $!";
 }
 
 while (1) {
-    my ($ts, $id, $dlc, $bus, $brs, $data, $rtr);
+    my ($ts, $id, $dlc, $bus, $brs, $data, $rtr, $is_fd);
     if ($compact) {
         my $got = read($bf, my $rec, 16);
         last if !defined($got) || $got == 0;
         die "short compact record header ($got bytes) at #$n\n" if $got != 16;
-        ($ts, $id, $dlc, $bus, $brs, $rtr) = unpack('Q<VCCCC', $rec);
+        my $flags;
+        ($ts, $id, $dlc, $bus, $brs, $flags) = unpack('Q<VCCCC', $rec);
+        $rtr = $compact_version == 3 ? ($flags & 1) : $flags;
+        $is_fd = $compact_version == 3 ? (($flags & 2) != 0) : undef;
         die "invalid DLC $dlc at #$n\n" if $dlc > 64;
         my $payload_len = $rtr ? 0 : $dlc;
         my $payload_got = read($bf, $data, $payload_len);
@@ -46,6 +51,7 @@ while (1) {
         $brs  = unpack('C', substr($rec, 14, 1));
         $data = substr($rec, 15, 64);
         $rtr  = unpack('C', substr($rec, 79, 1));
+        $is_fd = undef;
     }
 
     my $line = <$cf>;
@@ -69,7 +75,8 @@ while (1) {
             ? sprintf('%02X', ord(substr($data, $i, 1)))
             : '00';
     }
-    if (!$rtr && $csv_dlc > 0 && ($csv_dlc > 8 || $brs)) {
+    my $fd_row = defined($is_fd) ? $is_fd : ($csv_dlc > 8 || $brs);
+    if (!$rtr && $csv_dlc > 0 && $fd_row) {
         push @columns, $brs ? 'FD+BRS' : 'FD';
     }
     my $want = join(',', @columns) . ",\n";

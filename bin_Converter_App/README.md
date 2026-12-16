@@ -7,20 +7,21 @@ device. No GUI, no dependencies: one small native executable.
 canlog2csv LOG00000.BIN               # Vector ASC file (LOG00000.asc)
 canlog2csv LOG00000.BIN -o LOG00000.csv   # CSV file
 canlog2csv LOG00000.BIN -o LOG00000.asc   # Vector ASC file
-canlog2csv LOG00000.BIN -f asc -o out.asc --fd --brs
+canlog2csv LOG00000.BIN -f asc -o out.asc
 ```
 
 The logger writes one numbered file per logging session (`LOG00000.BIN`,
 `LOG00001.BIN`, ... selected by button press), so convert whichever file(s)
-you want. The converter detects both the compact format and older headerless
+you want. The converter detects compact v3/v2 files and older headerless
 captures.
 
 ## Input format
 
-New captures start with a 16-byte header followed by variable-length,
-little-endian records. Header bytes 0–7 are `CANLOGV2`; bytes 8–9 contain
-version `2`, bytes 10–11 contain header size `16`, and bytes 12–15 are
-reserved and zero.
+New captures use compact v3: a 16-byte header followed by variable-length,
+little-endian records. Header bytes 0–7 are `CANLOGV3`; bytes 8–9 contain
+version `3`, bytes 10–11 contain header size `16`, and bytes 12–15 are
+reserved and zero. Compact v2 files and older headerless files are still
+supported.
 
 Each record has a 16-byte header followed by payload data when applicable:
 
@@ -31,12 +32,13 @@ Each record has a 16-byte header followed by payload data when applicable:
 | 12            | 1    | dlc           | payload byte count, 0..64              |
 | 13            | 1    | bus_id        | 1, 2 or 3 (FDCAN instance)             |
 | 14            | 1    | brs           | FD bit-rate-switch flag (0/1)          |
-| 15            | 1    | is_rtr        | remote frame flag                      |
+| 15            | 1    | flags         | bit 0: remote frame; bit 1: CAN FD     |
 | 16            | dlc  | data          | data frames only; remote frames omit it |
 
-An 8-byte classic CAN data frame uses 24 bytes instead of the legacy 80-byte
-record. Older headerless captures are parsed as fixed 80-byte records. A
-truncated final compact record is reported and skipped.
+The explicit CAN FD flag preserves FD frames even when they have 8 or fewer
+bytes and BRS is off. An 8-byte classic CAN data frame uses 24 bytes instead
+of the legacy 80-byte record. Older headerless captures are parsed as fixed
+80-byte records. A truncated final compact record is reported and skipped.
 
 ## Options
 
@@ -47,7 +49,7 @@ truncated final compact record is reported and skipped.
 | `-b BUS`      | keep only records with this `bus_id` (1..3)                   |
 | `-H`          | CSV only: don't print the header line                         |
 | `-q`          | quiet: no summary on stderr                                   |
-| `--fd`        | ASC: write every frame as a CAN FD line (default: FD frames are those with > 8 bytes or BRS set) |
+| `--fd`        | ASC: force every non-empty data frame to a CAN FD line (default: use the recorded frame format; v2/legacy infer FD from > 8 bytes or BRS) |
 | `--brs`       | ASC: force BRS = 1 on FD frames (default: use the BRS flag recorded in each frame) |
 | `--raw-time`  | ASC: keep device timestamps instead of starting at 0.000000   |
 | `-h`          | help                                                           |
@@ -95,7 +97,8 @@ Design choices that matter for reader compatibility:
   otherwise read an empty FD frame as a remote frame.
 * **RTR frames are written with DLC 0.** SavvyCAN expects no data tokens
   after `r` and rejects the whole file if it has to invent them.
-* **BRS is recorded per frame** (`brs` byte in the record) and written to
+* **Frame format and BRS are recorded per frame** (`flags` and `brs` bytes in
+  v3 records) and written to
   both the CSV column and the ASC FD line / trailer flags field
   (`00001000`, or `00003000` when BRS is set). A frame whose recorded BRS
   is set is written as a CAN FD line even when it carries ≤ 8 bytes, so the

@@ -38,22 +38,27 @@ my $msg_re = qr/^\d+\.\d+\s+(\d+\s+(\w+\s+(Tx|Rx)|ErrorFrame)|CANFD)/;
 my ($n, $ts0) = (0, undef);
 read($bf, my $header, 16);
 my $compact = defined($header) && length($header) == 16 &&
-              substr($header, 0, 8) eq 'CANLOGV2';
+              substr($header, 0, 7) eq 'CANLOGV' &&
+              (substr($header, 7, 1) eq '2' || substr($header, 7, 1) eq '3');
+my $compact_version = $compact ? substr($header, 7, 1) : 0;
 if ($compact) {
     my ($version, $header_len, $reserved) = unpack('v v V', substr($header, 8));
     die "invalid compact header\n"
-        unless $version == 2 && $header_len == 16 && $reserved == 0;
+        unless $version == $compact_version && $header_len == 16 && $reserved == 0;
 } else {
     seek($bf, 0, 0) or die "seek $bin: $!";
 }
 
 while (1) {
-    my ($ts, $id, $dlc, $bus, $rbrs, $data, $rtr);
+    my ($ts, $id, $dlc, $bus, $rbrs, $data, $rtr, $is_fd);
     if ($compact) {
         my $got = read($bf, my $rec, 16);
         last if !defined($got) || $got == 0;
         die "short compact record header ($got bytes) at #$n\n" if $got != 16;
-        ($ts, $id, $dlc, $bus, $rbrs, $rtr) = unpack('Q<VCCCC', $rec);
+        my $flags;
+        ($ts, $id, $dlc, $bus, $rbrs, $flags) = unpack('Q<VCCCC', $rec);
+        $rtr = $compact_version == 3 ? ($flags & 1) : $flags;
+        $is_fd = $compact_version == 3 ? (($flags & 2) != 0) : undef;
         die "invalid DLC $dlc at #$n\n" if $dlc > 64;
         my $payload_len = $rtr ? 0 : $dlc;
         my $payload_got = read($bf, $data, $payload_len);
@@ -67,6 +72,7 @@ while (1) {
         $rbrs = unpack('C', substr($rec, 14, 1));
         $data = substr($rec, 15, 64);
         $rtr  = unpack('C', substr($rec, 79, 1));
+        $is_fd = undef;
     }
     $dlc = 64 if $dlc > 64;
     $ts0 //= $ts;
@@ -89,10 +95,11 @@ while (1) {
     my $want_time = sprintf('%d.%06d', int($dt / 1_000_000), $dt % 1_000_000);
 
     my $want_brs = ($brs || $rbrs) ? 1 : 0;
-    my $is_fd = !$rtr && $dlc > 0 && ($force_fd || $dlc > 8 || $rbrs);
+    my $want_fd = !$rtr && $dlc > 0 &&
+                  ($force_fd || (defined($is_fd) ? $is_fd : ($dlc > 8 || $rbrs)));
     my (@want, $kind);
 
-    if ($is_fd) {
+    if ($want_fd) {
         $kind = 'FD';
         # <time> CANFD <ch> Rx <id> <brs> <esi> <dlc> <len> <bytes...> 8 trailer fields
         die "ASC line $n: expected 2+2+1+1+1+$dlc+8 tokens, got " . (scalar @t - 1)

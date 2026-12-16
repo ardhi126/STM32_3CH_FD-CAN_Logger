@@ -7,7 +7,10 @@ import can
 from can.io.asc import ASCReader
 
 REC = 80
-V2_HEADER = b"CANLOGV2" + struct.pack("<HHI", 2, 16, 0)
+COMPACT_HEADERS = {
+    b"CANLOGV2": b"CANLOGV2" + struct.pack("<HHI", 2, 16, 0),
+    b"CANLOGV3": b"CANLOGV3" + struct.pack("<HHI", 3, 16, 0),
+}
 
 
 def read_bin(path):
@@ -15,18 +18,23 @@ def read_bin(path):
     with open(path, "rb") as f:
         raw = f.read()
     ts0 = None
-    if raw.startswith(b"CANLOGV2"):
-        assert raw[:16] == V2_HEADER, "invalid compact capture header"
+    compact_version = None
+    magic = raw[:8]
+    if magic in COMPACT_HEADERS:
+        assert raw[:16] == COMPACT_HEADERS[magic], "invalid compact capture header"
+        compact_version = int(magic[-1:])
         pos = 16
         records = []
         while pos < len(raw):
             assert len(raw) - pos >= 16, f"short compact record header at {pos}"
-            ts, rid, dlc, bus, brs, rtr = struct.unpack_from("<QIBBBB", raw, pos)
+            ts, rid, dlc, bus, brs, flags = struct.unpack_from("<QIBBBB", raw, pos)
+            rtr = flags & 1 if compact_version == 3 else flags
+            fd_status = bool(flags & 2) if compact_version == 3 else None
             payload_len = 0 if rtr else dlc
             assert dlc <= 64, f"invalid DLC {dlc} at {pos}"
             assert len(raw) - pos >= 16 + payload_len, f"short payload at {pos}"
             data = raw[pos + 16:pos + 16 + payload_len]
-            records.append((ts, rid, dlc, bus, brs, data, rtr))
+            records.append((ts, rid, dlc, bus, brs, data, rtr, fd_status))
             pos += 16 + payload_len
     else:
         assert len(raw) % REC == 0, "legacy file has a trailing partial record"
@@ -36,9 +44,9 @@ def read_bin(path):
             brs = raw[pos + 14]
             data = raw[pos + 15:pos + 15 + dlc]
             rtr = raw[pos + 79]
-            records.append((ts, rid, dlc, bus, brs, data, rtr))
+            records.append((ts, rid, dlc, bus, brs, data, rtr, None))
 
-    for ts, rid, dlc, bus, brs, data, rtr in records:
+    for ts, rid, dlc, bus, brs, data, rtr, fd_status in records:
         if ts0 is None:
             ts0 = ts
         out.append(
@@ -50,6 +58,7 @@ def read_bin(path):
                 dlc=min(dlc, 64),
                 bus=bus,
                 brs=bool(brs),
+                fd_status=fd_status,
                 data=data,
                 rtr=bool(rtr),
             )
@@ -74,7 +83,8 @@ def main(bin_path, asc_path, raw_time=False, fd_mode=False, brs_mode=False):
         assert g.is_extended_id == e["ext"], f"#{i} ext {g.is_extended_id} != {e['ext']}"
         assert g.is_remote_frame == e["rtr"], f"#{i} rtr {g.is_remote_frame} != {e['rtr']}"
         is_fd = (not e["rtr"]) and e["dlc"] > 0 and (
-            fd_mode or e["dlc"] > 8 or e["brs"])
+            fd_mode or (e["fd_status"] if e["fd_status"] is not None
+                        else e["dlc"] > 8 or e["brs"]))
         if e["rtr"]:
             assert g.dlc == 0, f"#{i} rtr dlc {g.dlc} (written as 0 on purpose)"
         else:
@@ -87,7 +97,8 @@ def main(bin_path, asc_path, raw_time=False, fd_mode=False, brs_mode=False):
             assert g.dlc == e["dlc"], f"#{i} dlc {g.dlc} != {e['dlc']}"
             assert bytes(g.data) == e["data"], f"#{i} data mismatch"
     kinds = sum(1 for e in exp if (not e["rtr"]) and e["dlc"] > 0
-                and (fd_mode or e["dlc"] > 8 or e["brs"]))
+                and (fd_mode or (e["fd_status"] if e["fd_status"] is not None
+                                 else e["dlc"] > 8 or e["brs"])))
     print(f"OK: {len(got)} frames read back by python-can {can.__version__} "
           f"({kinds} FD, {len(got) - kinds} classic/RTR) match {bin_path}")
 

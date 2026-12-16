@@ -6,7 +6,7 @@
  *   - ASC  : Vector CANalyzer/CANoe ASCII log (also read by SavvyCAN,
  *            python-can, canmatrix, ...)
  *
- * Compact v2 uses a 16-byte CANLOGV2 header followed by records containing
+ * Compact v2/v3 use a 16-byte header followed by records containing
  * 16 bytes of metadata and only the payload bytes actually used.
  *
  * Legacy record layout (packed, little-endian, 80 bytes):
@@ -50,11 +50,11 @@
 #define BRS_OFF    14u
 #define DATA_OFF   15u
 #define RTR_OFF    79u
-#define V2_HEADER_SIZE 16u
-#define V2_RECORD_HEADER_SIZE 16u
+#define COMPACT_HEADER_SIZE 16u
+#define COMPACT_RECORD_HEADER_SIZE 16u
 
-static const unsigned char V2_MAGIC[8] = {
-    'C', 'A', 'N', 'L', 'O', 'G', 'V', '2'
+static const unsigned char COMPACT_MAGIC_PREFIX[7] = {
+    'C', 'A', 'N', 'L', 'O', 'G', 'V'
 };
 
 #define IN_BUF     (4u * 1024u * 1024u)
@@ -251,7 +251,7 @@ static void usage(FILE *fp, const char *prog)
     fprintf(fp,
         "Usage: %s [options] <file.bin>\n"
         "\n"
-        "Convert a CAN Logger .BIN capture (legacy or compact v2) to CSV or\n"
+        "Convert a CAN Logger .BIN capture (legacy or compact v2/v3) to CSV or\n"
         "Vector ASC (readable by CANoe / CANalyzer, SavvyCAN, python-can).\n"
         "\n"
         "Options:\n"
@@ -460,8 +460,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    size_t have = fread(in_buf, 1, V2_HEADER_SIZE, in_fp);
+    size_t have = fread(in_buf, 1, COMPACT_HEADER_SIZE, in_fp);
     int compact_format = 0;
+    unsigned compact_version = 0;
     if (ferror(in_fp)) {
         fprintf(stderr, "%s: read error: %s\n", prog, strerror(errno));
         if (in_fp != stdin)
@@ -473,13 +474,17 @@ int main(int argc, char **argv)
         free(g_out);
         return 1;
     }
-    if ((have == V2_HEADER_SIZE) &&
-        (memcmp(in_buf, V2_MAGIC, sizeof(V2_MAGIC)) == 0)) {
-        if ((in_buf[8] != 2u) || (in_buf[9] != 0u) ||
-            (in_buf[10] != V2_HEADER_SIZE) || (in_buf[11] != 0u) ||
+    if ((have == COMPACT_HEADER_SIZE) &&
+        (memcmp(in_buf, COMPACT_MAGIC_PREFIX,
+                sizeof(COMPACT_MAGIC_PREFIX)) == 0) &&
+        ((in_buf[7] == '2') || (in_buf[7] == '3'))) {
+        compact_version = (unsigned)(in_buf[7] - '0');
+        if ((in_buf[8] != (char)compact_version) || (in_buf[9] != 0u) ||
+            (in_buf[10] != COMPACT_HEADER_SIZE) || (in_buf[11] != 0u) ||
             (in_buf[12] != 0u) || (in_buf[13] != 0u) ||
             (in_buf[14] != 0u) || (in_buf[15] != 0u)) {
-            fprintf(stderr, "%s: unsupported or invalid CANLOG v2 header\n", prog);
+            fprintf(stderr, "%s: unsupported or invalid CANLOG v%u header\n",
+                    prog, compact_version);
             if (in_fp != stdin)
                 fclose(in_fp);
             if (g_out_fp != stdout)
@@ -510,7 +515,7 @@ int main(int argc, char **argv)
     uint64_t bus_count[256];
     memset(bus_count, 0, sizeof(bus_count));
 
-    uint64_t input_offset = compact_format ? V2_HEADER_SIZE : 0U;
+    uint64_t input_offset = compact_format ? COMPACT_HEADER_SIZE : 0U;
     int input_invalid = 0;
 
     for (;;) {
@@ -522,18 +527,33 @@ int main(int argc, char **argv)
             unsigned char normalized[REC_SIZE];
             const unsigned char *p;
             size_t record_size;
+            int has_explicit_fd = 0;
+            int record_is_fd = 0;
 
             if (compact_format) {
                 const unsigned char *src = (const unsigned char *)in_buf + consumed;
                 uint8_t dlc;
+                uint8_t flags;
                 uint8_t rtr;
                 size_t payload_size;
 
-                if ((avail - consumed) < V2_RECORD_HEADER_SIZE)
+                if ((avail - consumed) < COMPACT_RECORD_HEADER_SIZE)
                     break;
 
                 dlc = src[12];
-                rtr = src[15];
+                flags = src[15];
+                rtr = compact_version == 3u ? (uint8_t)(flags & 1u) : flags;
+                if ((compact_version == 3u) && ((flags & 0xFCu) != 0u)) {
+                    fprintf(stderr,
+                            "%s: invalid frame flags 0x%02X at input byte %llu\n",
+                            prog, (unsigned)flags,
+                            (unsigned long long)(input_offset + consumed + 15U));
+                    input_invalid = 1;
+                    break;
+                }
+                has_explicit_fd = (compact_version == 3u);
+                record_is_fd = (compact_version == 3u) &&
+                               ((flags & 2u) != 0u);
                 if (dlc > MAX_DLC) {
                     fprintf(stderr,
                             "%s: invalid DLC %u at input byte %llu\n",
@@ -543,7 +563,7 @@ int main(int argc, char **argv)
                     break;
                 }
                 payload_size = (rtr != 0U) ? 0U : dlc;
-                record_size = V2_RECORD_HEADER_SIZE + payload_size;
+                record_size = COMPACT_RECORD_HEADER_SIZE + payload_size;
                 if ((avail - consumed) < record_size)
                     break;
 
@@ -551,7 +571,7 @@ int main(int argc, char **argv)
                 memcpy(normalized, src, 15U);
                 if (payload_size != 0U)
                     memcpy(normalized + DATA_OFF,
-                           src + V2_RECORD_HEADER_SIZE, payload_size);
+                           src + COMPACT_RECORD_HEADER_SIZE, payload_size);
                 normalized[RTR_OFF] = rtr;
                 p = normalized;
             } else {
@@ -603,7 +623,8 @@ int main(int argc, char **argv)
                 const uint8_t csv_dlc = rtr ? 0 : dlc;
                 const unsigned data_columns = csv_dlc > 8 ? csv_dlc : 8;
                 const int is_fd = !rtr && csv_dlc > 0 &&
-                                  (csv_dlc > 8 || brs != 0);
+                                  (has_explicit_fd ? record_is_fd
+                                                   : (csv_dlc > 8 || brs != 0));
 
                 /* worst case line length is < 300 bytes */
                 char *o = out_room(320);
@@ -637,7 +658,10 @@ int main(int argc, char **argv)
 
                 /* A frame is written as CAN FD when it is >8 bytes, the
                  * capture marked it bit-rate-switched, or --fd is given. */
-                const int is_fd = !rtr && dlc > 0 && (g_force_fd || dlc > 8 || brs != 0);
+                const int is_fd = !rtr && dlc > 0 &&
+                                  (g_force_fd ||
+                                   (has_explicit_fd ? record_is_fd
+                                                    : (dlc > 8 || brs != 0)));
                 const int brs_out = g_brs ? 1 : (brs ? 1 : 0);
 
                 /* worst case line length is < 270 bytes */

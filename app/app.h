@@ -32,13 +32,14 @@
   *   IDLE_FLUSH_MS (2 s) without a frame the partial buffer still in RAM is
   *   flushed and synced, so quiet sessions don't hold data in RAM only.
   *
-  * Capture file format v2:
-  *   - 16-byte header: "CANLOGV2", version 2, header length 16, reserved 0.
-  *   - Each record: timestamp_us (8), id (4), dlc, bus_id, brs, is_rtr,
+  * Capture file format v3:
+  *   - 16-byte header: "CANLOGV3", version 3, header length 16, reserved 0.
+  *   - Each record: timestamp_us (8), id (4), dlc, bus_id, brs, flags,
   *     then exactly `dlc` payload bytes for a data frame (no data bytes for
-  *     remote frames). All multibyte values are little-endian.
-  *   - Existing v1 captures (headerless, fixed 80-byte records) remain
-  *     readable by the companion converter.
+  *     remote frames). flags bit 0 is RTR; bit 1 is CAN FD. All multibyte
+  *     values are little-endian.
+  *   - Existing v1 (headerless) and v2 captures remain readable by the
+  *     companion converter.
   *
   * Ping-pong contract (producer = ISR, consumer = app_loop):
   *   - Capacity is 2 x 51,200 bytes. Records never cross half boundaries;

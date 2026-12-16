@@ -129,11 +129,11 @@ _Static_assert((PP_HALF_BYTES >= (LOG_RECORD_HEADER_SIZE + 64U)),
                "a half must fit the largest CAN FD record");
 
 /* New captures start with this header. Record fields are little-endian:
-   timestamp_us (8), id (4), dlc, bus_id, brs, is_rtr, then `dlc` payload
+   timestamp_us (8), id (4), dlc, bus_id, brs, flags, then `dlc` payload
    bytes for data frames (zero payload bytes for remote frames). */
 static const uint8_t s_log_header[LOG_HEADER_SIZE] = {
-    'C', 'A', 'N', 'L', 'O', 'G', 'V', '2',
-    2U, 0U, LOG_HEADER_SIZE, 0U, 0U, 0U, 0U, 0U
+    'C', 'A', 'N', 'L', 'O', 'G', 'V', '3',
+    3U, 0U, LOG_HEADER_SIZE, 0U, 0U, 0U, 0U, 0U
 };
 
 /* 16 CAN DLC codes (0..15) -> payload byte count (CAN FD table). */
@@ -388,6 +388,7 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
     uint32_t record_len;
     uint32_t i;
     bool is_rtr;
+    bool is_fd;
 
     /* Standby / error: dummy consumer. The caller already drained the frame
        out of the HW FIFO; drop it here without touching any ping-pong state,
@@ -404,6 +405,7 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
     }
     payload_len = s_dlc_bytes[dlc_code];
     is_rtr = (hdr->RxFrameType == FDCAN_REMOTE_FRAME);
+    is_fd = (hdr->FDFormat == FDCAN_FD_CAN);
     record_len = LOG_RECORD_HEADER_SIZE + (is_rtr ? 0U : payload_len);
 
     h = s_pp_half;
@@ -435,8 +437,10 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
     }
     s_half[h][used + 12U] = (uint8_t)payload_len;
     s_half[h][used + 13U] = (uint8_t)(bus_idx + 1U);
-    s_half[h][used + 14U] = (hdr->BitRateSwitch != 0U) ? 1U : 0U;
-    s_half[h][used + 15U] = is_rtr ? 1U : 0U;
+    s_half[h][used + 14U] =
+        (is_fd && (hdr->BitRateSwitch == FDCAN_BRS_ON)) ? 1U : 0U;
+    s_half[h][used + 15U] =
+        (is_rtr ? 1U : 0U) | (is_fd ? 2U : 0U);
     if (!is_rtr)
     {
         for (i = 0U; i < payload_len; i++)
