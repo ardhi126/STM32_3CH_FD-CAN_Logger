@@ -607,6 +607,12 @@ int main(int argc, char **argv)
             uint8_t rtr  = p[RTR_OFF];
             const unsigned char *data = p + DATA_OFF;
 
+            /* A classic CAN frame cannot carry more than 8 data bytes.
+             * Recover malformed v3 records using the explicit frame-format
+             * flag while retaining the original record size for parsing. */
+            if (has_explicit_fd && !record_is_fd && !rtr && dlc > 8u)
+                dlc = 8u;
+
             if (g_bus_filter >= 0 && bus != (uint8_t)g_bus_filter) {
                 n_skipped++;
                 consumed += record_size;
@@ -619,7 +625,9 @@ int main(int argc, char **argv)
                 ts0 = ts;
                 have_ts0 = 1;
             }
-            uint64_t dts = ts - ts0;
+            /* Independent FDCAN counters can differ slightly at session
+             * start, so an early frame on another bus may precede ts0. */
+            uint64_t dts = (ts >= ts0) ? (ts - ts0) : 0U;
 
             /* extended ID: flag bit 31 (stack dependent) or a value > 0x7FF */
             int ext = ((id >> 31) & 1u) || (id > 0x7FFu);
@@ -667,8 +675,8 @@ int main(int argc, char **argv)
                 uint64_t sec; uint32_t frac;
                 split_time(g_raw_time ? ts : dts, &sec, &frac);
 
-                /* A frame is written as CAN FD when it is >8 bytes, the
-                 * capture marked it bit-rate-switched, or --fd is given. */
+                /* V3 uses the explicit frame-format flag; older captures
+                 * infer FD from length/BRS, and --fd overrides either. */
                 const int is_fd = !rtr && dlc > 0 &&
                                   (g_force_fd ||
                                    (has_explicit_fd ? record_is_fd

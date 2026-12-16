@@ -62,6 +62,8 @@ while (1) {
     my $ext = (($id >> 31) & 1) || $id > 0x7FF;
     $id &= $ext ? 0x1FFFFFFF : 0x7FF;
     my $csv_dlc = $rtr ? 0 : $dlc;
+    $csv_dlc = 8 if $compact_version == 3 && defined($is_fd) &&
+                    !$is_fd && !$rtr && $csv_dlc > 8;
     my @columns = (
         $ts,
         sprintf('%08X', $id),

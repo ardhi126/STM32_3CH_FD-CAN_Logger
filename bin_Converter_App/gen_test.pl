@@ -29,6 +29,8 @@ for my $i (0 .. $n - 1) {
     my $bus = 1 + ($i % 3);
     my $rtr = ($i % 97 == 0) ? 1 : 0;
     my $fd = $dlc > 8 || ($dlc == 8 && ($i % 2) == 0);
+    $fd = 0 if $compact_v3 && $i == 21; # malformed classic DLC exercises clamp
+    my $record_t = ($compact_v3 && $i == 1) ? $t - 102 : $t;
     # BRS is only meaningful on CAN FD frames (>8 bytes); vary it so the
     # converter and validators exercise both 0 and 1.
     my $brs = ($fd && $dlc > 8 && ($i % 3) == 0) ? 1 : 0;
@@ -42,10 +44,10 @@ for my $i (0 .. $n - 1) {
     if ($compact) {
         my $payload = $rtr ? '' : substr($data, 0, $dlc);
         my $flags = $rtr | ($compact_v3 && $fd ? 2 : 0);
-        print {$fh} pack('Q<V C C C C', $t, $id, $dlc, $bus, $brs, $flags),
+        print {$fh} pack('Q<V C C C C', $record_t, $id, $dlc, $bus, $brs, $flags),
                     $payload;
     } else {
-        print {$fh} pack('Q<V C C C', $t, $id, $dlc, $bus, $brs),
+        print {$fh} pack('Q<V C C C', $record_t, $id, $dlc, $bus, $brs),
                     $data, pack('C', $rtr);
     }
 }

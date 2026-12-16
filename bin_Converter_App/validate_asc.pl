@@ -91,10 +91,12 @@ while (1) {
     my $ext = (($id >> 31) & 1) || $id > 0x7FF;
     my $want_id = sprintf($ext ? '%08x' : '%03x', $ext ? ($id & 0x1FFFFFFF) : ($id & 0x7FF));
     $want_id .= 'x' if $ext;
-    my $dt = $raw ? $ts : $ts - $ts0;
+    my $dt = $raw ? $ts : ($ts >= $ts0 ? $ts - $ts0 : 0);
     my $want_time = sprintf('%d.%06d', int($dt / 1_000_000), $dt % 1_000_000);
 
     my $want_brs = ($brs || $rbrs) ? 1 : 0;
+    $dlc = 8 if $compact_version == 3 && defined($is_fd) &&
+                !$is_fd && !$rtr && $dlc > 8;
     my $want_fd = !$rtr && $dlc > 0 &&
                   ($force_fd || (defined($is_fd) ? $is_fd : ($dlc > 8 || $rbrs)));
     my (@want, $kind);

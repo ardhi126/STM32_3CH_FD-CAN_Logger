@@ -398,14 +398,18 @@ static void app_rx_isr_append(uint32_t bus_idx, const FDCAN_RxHeaderTypeDef *hdr
         return;
     }
 
+    is_fd = (hdr->FDFormat == FDCAN_FD_CAN);
     dlc_code = hdr->DataLength;
     if (dlc_code > 15U)
     {
         dlc_code = 15U;
     }
+    if (!is_fd && (dlc_code > 8U))
+    {
+        dlc_code = 8U;
+    }
     payload_len = s_dlc_bytes[dlc_code];
     is_rtr = (hdr->RxFrameType == FDCAN_REMOTE_FRAME);
-    is_fd = (hdr->FDFormat == FDCAN_FD_CAN);
     record_len = LOG_RECORD_HEADER_SIZE + (is_rtr ? 0U : payload_len);
 
     h = s_pp_half;

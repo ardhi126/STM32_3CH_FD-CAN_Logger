@@ -40,7 +40,9 @@ Each record has a 16-byte header followed by payload data when applicable:
 The explicit CAN FD flag preserves FD frames even when they have 8 or fewer
 bytes and BRS is off. An 8-byte classic CAN data frame uses 24 bytes instead
 of the legacy 80-byte record. Older headerless captures are parsed as fixed
-80-byte records. A truncated final compact record is reported and skipped.
+80-byte records. For v3 records marked classic, the converter caps an invalid
+DLC above 8 to 8 bytes. A truncated final compact record is reported and
+skipped.
 
 ## Options
 

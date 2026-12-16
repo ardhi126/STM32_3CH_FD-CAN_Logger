@@ -47,11 +47,15 @@ def read_bin(path):
             records.append((ts, rid, dlc, bus, brs, data, rtr, None))
 
     for ts, rid, dlc, bus, brs, data, rtr, fd_status in records:
+        if fd_status is False and not rtr and dlc > 8:
+            dlc = 8
+            data = data[:8]
         if ts0 is None:
             ts0 = ts
+        delta = max(0, ts - ts0)
         out.append(
             dict(
-                ts=(ts - ts0) / 1e6,
+                ts=delta / 1e6,
                 raw_ts=ts,
                 id=rid & (0x1FFFFFFF if ((rid >> 31) & 1) or rid > 0x7FF else 0x7FF),
                 ext=bool((rid >> 31) & 1) or rid > 0x7FF,
