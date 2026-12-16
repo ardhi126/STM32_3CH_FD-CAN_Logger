@@ -95,7 +95,7 @@ void app_tick_hook(void);
  *        Services the TinyUSB CDC command protocol, button debounce and mode
  *        toggles, flushing full ping-pong halves to SD, error auto-retry,
  *        mode detection (idle vs running),
- *        LED patterns and the 2 s UART status report. Never blocks except
+ *        LED patterns and the 500 ms USB CDC status report. Never blocks except
  *        for the flush itself.
  */
 void app_loop(void);

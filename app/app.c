@@ -218,6 +218,7 @@ static uint32_t s_write_errors;
 static uint32_t s_flush_count;
 static uint32_t s_reopen_at;
 static uint32_t s_next_report;
+static uint32_t s_last_report_at;
 static uint32_t s_led_next;
 static uint32_t s_last_err_log;
 static char s_config_text[CONFIG_TEXT_SIZE];
@@ -1828,8 +1829,10 @@ static void app_report(uint32_t now)
 {
     Usb_CdcStatus status;
     uint32_t i;
+    const uint32_t elapsed_ms = now - s_last_report_at;
 
     s_next_report = now + REPORT_PERIOD_MS;
+    s_last_report_at = now;
     status.mode = (uint8_t)s_mode;
     status.frame_total = s_frame_total;
     status.byte_total = s_byte_total;
@@ -1843,7 +1846,9 @@ static void app_report(uint32_t now)
         const uint32_t now_fr = s_bus_fr[i];
         const uint32_t frame_delta = now_fr - s_bus_fr_prev[i];
         const uint64_t rate =
-            ((uint64_t)frame_delta * 1000U) / REPORT_PERIOD_MS;
+            (elapsed_ms == 0U)
+                ? 0U
+                : ((uint64_t)frame_delta * 1000U) / elapsed_ms;
         FDCAN_ProtocolStatusTypeDef st;
 
         s_bus_fr_prev[i] = now_fr;
@@ -1900,6 +1905,7 @@ void app_init(void)
     }
     s_mode = APP_MODE_STANDBY;
     HAL_GPIO_WritePin(LED_GPIO_Port, LED_Pin, GPIO_PIN_RESET);           /* LED off */
+    s_last_report_at = now;
     s_next_report = now + REPORT_PERIOD_MS;
     s_led_next = 0U;
 
@@ -1952,7 +1958,7 @@ void app_loop(void)
         app_flush_pending(idle_flush);
     }
 
-    /* 1b. Report each frame-drop burst as it happens - the 2 s status line
+    /* 1b. Report each frame-drop burst as it happens - the CDC snapshot
           only shows cumulative totals, which hide when a drop occurred. */
     {
         const uint32_t loss = s_loss_ram + s_loss_fifo;
@@ -2000,9 +2006,12 @@ void app_loop(void)
     /* 5. Mode-aware LED pattern. */
     app_led_update(now);
 
-    /* 6. 2 s status line (every mode). */
-    if ((int32_t)(now - s_next_report) >= 0)
+    /* 6. Status snapshot (every mode). Re-sample after possible SD I/O. */
     {
-        app_report(now);
+        const uint32_t report_now = HAL_GetTick();
+        if ((int32_t)(report_now - s_next_report) >= 0)
+        {
+            app_report(report_now);
+        }
     }
 }
